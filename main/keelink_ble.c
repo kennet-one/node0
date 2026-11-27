@@ -531,7 +531,7 @@ esp_err_t keelink_ble_init(void)
 	s_start_state = BLE_START_TX_TASK;
 	boot_checkpoint_set(60);
 	if (xTaskCreateWithCaps(tx_task, "keelink_ble_tx", BLE_TX_TASK_STACK, NULL, 5,
-		&s_tx_task, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+		&s_tx_task, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
 		err = ESP_ERR_NO_MEM;
 		goto fail_nimble;
 	}

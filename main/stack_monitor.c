@@ -319,7 +319,7 @@ void stack_monitor_start(UBaseType_t priority)
 			NULL,
 			priority,
 			NULL,
-			MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+			MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 
 	if (ok != pdPASS) {
 		ESP_LOGE(TAG, "failed to create stack_monitor task");

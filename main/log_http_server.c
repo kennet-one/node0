@@ -2593,6 +2593,103 @@ static esp_err_t http_send_buffer_chunked(httpd_req_t *req, const char *data,
 	return httpd_resp_send_chunk(req, NULL, 0);
 }
 
+/* ---- /nodes JSON single-flight cache -------------------------------
+ * Crash 2026-11-27 08:24 (rc16): http_nodes_get and the keelink inventory
+ * worker both walked mesh_v2_root_stats_for_mac (24 reliable-lock takes per
+ * builder) during a child-OTA relay push and deadlocked the FreeRTOS kernel
+ * (corrupted mutex wait-list walk -> interrupt WDT). Fix: ONE builder at a
+ * time, readers get a cheap memcpy of the last snapshot (double buffer, swap
+ * under a short lock; a build never writes the buffer a reader may copy). */
+#define NODES_CACHE_TTL_MS 2500U
+
+static char *s_nodes_cache_buf[2];
+static size_t s_nodes_cache_len[2];
+static SemaphoreHandle_t s_nodes_cache_build_lock; /* serializes builders */
+static SemaphoreHandle_t s_nodes_cache_copy_lock;  /* active idx/len/time + copies */
+static uint8_t s_nodes_cache_active;
+static int64_t s_nodes_cache_time_us;
+static bool s_nodes_cache_inited;
+
+static void nodes_json_cache_init(void)
+{
+	if (s_nodes_cache_inited) {
+		return;
+	}
+	s_nodes_cache_build_lock = xSemaphoreCreateMutex();
+	s_nodes_cache_copy_lock = xSemaphoreCreateMutex();
+	for (int i = 0; i < 2; i++) {
+		s_nodes_cache_buf[i] = heap_caps_malloc(MESH_STATUS_JSON_MAX,
+		                                        MALLOC_CAP_SPIRAM |
+		                                        MALLOC_CAP_8BIT);
+		if (!s_nodes_cache_buf[i]) {
+			s_nodes_cache_buf[i] = malloc(MESH_STATUS_JSON_MAX);
+		}
+		if (s_nodes_cache_buf[i]) {
+			s_nodes_cache_buf[i][0] = '\0';
+		}
+		s_nodes_cache_len[i] = 0;
+	}
+	if (!s_nodes_cache_build_lock || !s_nodes_cache_copy_lock ||
+	    !s_nodes_cache_buf[0] || !s_nodes_cache_buf[1]) {
+		ESP_LOGE(TAG, "nodes JSON cache alloc failed; /nodes builds directly");
+		return;
+	}
+	s_nodes_cache_active = 0;
+	s_nodes_cache_time_us = 0;
+	s_nodes_cache_inited = true;
+}
+
+/* Copies a fresh-enough /nodes JSON into out (cap >= MESH_STATUS_JSON_MAX);
+ * returns the length. Never blocks beyond a short memcpy. */
+static size_t nodes_json_cached_copy(char *out, size_t cap)
+{
+	if (!s_nodes_cache_inited) {
+		return append_nodes_json(out, cap, 0);
+	}
+	int64_t now = esp_timer_get_time();
+	bool stale = false;
+
+	xSemaphoreTake(s_nodes_cache_copy_lock, portMAX_DELAY);
+	stale = (now - s_nodes_cache_time_us) >
+	        ((int64_t)NODES_CACHE_TTL_MS * 1000);
+	xSemaphoreGive(s_nodes_cache_copy_lock);
+
+	if (stale &&
+	    xSemaphoreTake(s_nodes_cache_build_lock, 0) == pdTRUE) {
+		/* We are THE builder; others keep serving the stale snapshot. */
+		xSemaphoreTake(s_nodes_cache_copy_lock, portMAX_DELAY);
+		stale = (esp_timer_get_time() - s_nodes_cache_time_us) >
+		        ((int64_t)NODES_CACHE_TTL_MS * 1000);
+		uint8_t build_slot = (uint8_t)(s_nodes_cache_active ^ 1);
+		xSemaphoreGive(s_nodes_cache_copy_lock);
+
+		if (stale) {
+			size_t pos = append_nodes_json(s_nodes_cache_buf[build_slot],
+			                               MESH_STATUS_JSON_MAX, 0);
+			if (pos > 0 && pos < MESH_STATUS_JSON_MAX - 2) {
+				s_nodes_cache_len[build_slot] = pos;
+				xSemaphoreTake(s_nodes_cache_copy_lock, portMAX_DELAY);
+				s_nodes_cache_active = build_slot;
+				s_nodes_cache_time_us = esp_timer_get_time();
+				xSemaphoreGive(s_nodes_cache_copy_lock);
+			}
+		}
+		xSemaphoreGive(s_nodes_cache_build_lock);
+	}
+
+	xSemaphoreTake(s_nodes_cache_copy_lock, portMAX_DELAY);
+	uint8_t idx = s_nodes_cache_active;
+	size_t len = s_nodes_cache_len[idx];
+	if (len == 0 || len > cap) {
+		xSemaphoreGive(s_nodes_cache_copy_lock);
+		/* First call raced the very first build — build directly once. */
+		return append_nodes_json(out, cap, 0);
+	}
+	memcpy(out, s_nodes_cache_buf[idx], len);
+	xSemaphoreGive(s_nodes_cache_copy_lock);
+	return len;
+}
+
 static esp_err_t http_nodes_get(httpd_req_t *req)
 {
 	enum { NODES_JSON_MAX = MESH_STATUS_JSON_MAX };
@@ -2603,10 +2700,9 @@ static esp_err_t http_nodes_get(httpd_req_t *req)
 		return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
 		                           "no memory for nodes");
 	}
-	out[0] = '\0';
 
-	size_t pos = append_nodes_json(out, NODES_JSON_MAX, 0);
-	if (pos >= NODES_JSON_MAX - 2) {
+	size_t pos = nodes_json_cached_copy(out, NODES_JSON_MAX);
+	if (pos == 0 || pos >= NODES_JSON_MAX - 2) {
 		free(out);
 		return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
 		                           "nodes JSON truncated");
@@ -3302,7 +3398,14 @@ static size_t append_node_v2_json_fields(char *out, size_t cap, size_t pos,
                                          const uint8_t mac[6], uint32_t now)
 {
 	mesh_v2_root_stats_t st;
-	bool has_v2 = mac && mesh_v2_root_stats_for_mac(mac, &st);
+	/* Deep root stats take the reliable-layer lock; during an OTA relay push
+	 * two concurrent /nodes-family builders deadlocked the FreeRTOS kernel
+	 * at the recursive-mutex event list (interrupt WDT crash 2026-11-27
+	 * 08:24, http_nodes_get vs keelink publish_inventory_snapshot). Serve
+	 * shallow data while any OTA transfer is active — mirrors the guard
+	 * in append_node_health_json_fields. */
+	bool ota_active = remote_op_busy() || ota_v3_busy();
+	bool has_v2 = mac && !ota_active && mesh_v2_root_stats_for_mac(mac, &st);
 	long v2_age_ms = -1;
 	long v2_ack_tx_age_ms = -1;
 
@@ -8655,6 +8758,8 @@ esp_err_t log_http_server_init(void)
 
 	strncpy(s_local_tag, "node0", sizeof(s_local_tag) - 1);
 	s_local_tag[sizeof(s_local_tag) - 1] = '\0';
+
+	nodes_json_cache_init();
 
 	portENTER_CRITICAL(&s_selection_lock);
 	mac_copy(s_sel_mac, s_local_mac);

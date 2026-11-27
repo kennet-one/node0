@@ -162,6 +162,13 @@ static uint32_t s_queue_rejected;
 static uint32_t s_compat_dropped;
 static bool fabric_queue_enabled(void);
 static bool s_inventory_dirty;
+/* Debounce: mesh flapping (joins/leaves during OTA pushes) used to re-arm the
+ * dirty flag every few seconds and the worker rebuilt the full node-list JSON
+ * (24 reliable-lock takes) straight into the crash 2026-11-27 08:24 window.
+ * Publish at most every KEELINK_INVENTORY_MIN_INTERVAL_MS; re-arm the flag
+ * when the event arrives too soon so it is not lost. */
+#define KEELINK_INVENTORY_MIN_INTERVAL_MS 3000U
+static uint32_t s_inventory_last_ms;
 static uint32_t s_last_heartbeat_ms;
 static uint32_t s_last_ws_ping_ms;
 static uint32_t s_last_ws_pong_ms;
@@ -909,7 +916,20 @@ static void worker_task(void *arg)
 			inventory = true;
 		}
 		unlock();
-		if (inventory) publish_inventory_snapshot();
+		if (inventory) {
+			uint32_t now = now_ms();
+			if ((uint32_t)(now - s_inventory_last_ms) >=
+			    KEELINK_INVENTORY_MIN_INTERVAL_MS) {
+				s_inventory_last_ms = now;
+				publish_inventory_snapshot();
+			} else {
+				/* Too soon after the last snapshot: re-arm and
+				 * retry on a later 250 ms tick. */
+				lock();
+				s_inventory_dirty = true;
+				unlock();
+			}
+		}
 
 		uint32_t dropped = 0;
 		lock();
@@ -1897,7 +1917,7 @@ esp_err_t keelink_server_init(void)
 	}
 	s_session_id = ((uint64_t)esp_random() << 32) | esp_random();
 	if (xTaskCreateWithCaps(worker_task, "keelink_tx", KEELINK_WORKER_STACK, NULL, 5,
-		&s_worker, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+		&s_worker, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
 		free(s_fabric_messages);
 		s_fabric_messages = NULL;
 		free(s_replay);
