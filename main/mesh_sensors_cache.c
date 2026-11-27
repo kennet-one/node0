@@ -1,4 +1,5 @@
 #include "mesh_sensors_cache.h"
+#include "fleet_snapshot.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -367,8 +368,10 @@ int mesh_sensors_cache_json(char *out, size_t cap)
 		bool have_mac = n.have_mac;
 		portEXIT_CRITICAL(&s_lock);
 
+		fleet_node_t fleet_entry = {0};
 		mesh_v2_root_stats_t st;
-		bool seen = have_mac && mesh_v2_root_stats_for_mac(n.mac, &st);
+		bool seen = have_mac && fleet_snapshot_find(n.mac, &fleet_entry);
+		if (seen) st = fleet_entry.stats; else memset(&st, 0, sizeof(st));
 		// online = seen and recently heard: valid ping OR fresh v2/tunnel frame
 		bool online = seen && st.seen &&
 			((st.ping_valid && st.ping_age_ms < 180000) ||

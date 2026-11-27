@@ -1,4 +1,5 @@
 #include "log_http_server.h"
+#include "fleet_snapshot.h"
 
 #include <stdarg.h>
 #include <stdbool.h>
@@ -3436,8 +3437,12 @@ static size_t append_node_v2_json_fields(char *out, size_t cap, size_t pos,
 	 * 08:24, http_nodes_get vs keelink publish_inventory_snapshot). Serve
 	 * shallow data while any OTA transfer is active — mirrors the guard
 	 * in append_node_health_json_fields. */
-	bool ota_active = remote_op_busy() || ota_v3_busy();
-	bool has_v2 = mac && !ota_active && mesh_v2_root_stats_for_mac(mac, &st);
+	/* Arch pass phase 2: read the fleet snapshot instead of walking the
+	 * reliable lock (single publisher at 250 ms; this builder is now fully
+	 * lock-free). */
+	fleet_node_t fleet_entry = {0};
+	bool has_v2 = mac && fleet_snapshot_find(mac, &fleet_entry);
+	if (has_v2) st = fleet_entry.stats;
 	long v2_age_ms = -1;
 	long v2_ack_tx_age_ms = -1;
 
@@ -3549,8 +3554,9 @@ static size_t append_node_health_json_fields(char *out, size_t cap, size_t pos,
 	 * waits collided with the mesh RX adapter mutex -> interrupt WDT crash
 	 * (2026-11-27 02:49, http_nodes_get vs ota_v3_root chunk push). Serve
 	 * shallow data while any OTA transfer is active. */
-	bool ota_active = remote_op_busy() || ota_v3_busy();
-	bool has_v2 = mac && !ota_active && mesh_v2_root_stats_for_mac(mac, &v2);
+	fleet_node_t fleet_entry = {0};
+	bool has_v2 = mac && fleet_snapshot_find(mac, &fleet_entry);
+	if (has_v2) v2 = fleet_entry.stats;
 	bool remote = mac && !mac_eq(mac, s_local_mac);
 	bool has_nodeinfo = last_nodeinfo_ms != 0;
 	bool has_route_history = last_route_ms != 0;
@@ -3914,7 +3920,9 @@ static size_t append_node_list_entry(char *out, size_t cap, size_t pos,
 {
 	mesh_v2_root_stats_t st;
 	memset(&st, 0, sizeof(st));
-	bool has_v2 = !local && mesh_v2_root_stats_for_mac(node->mac, &st);
+	fleet_node_t fleet_entry = {0};
+	bool has_v2 = !local && fleet_snapshot_find(node->mac, &fleet_entry);
+	if (has_v2) st = fleet_entry.stats; else memset(&st, 0, sizeof(st));
 	bool route_seen = local || route_table_contains(routes, route_count, node->mac);
 	uint32_t app_last_ms = local ? now : node_last_app_ms(node->mac);
 	long telemetry_age_ms = local ? 0 : timestamp_age_ms(now, app_last_ms);
