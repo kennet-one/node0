@@ -281,6 +281,13 @@ static void stack_monitor_task(void *arg)
 			xSemaphoreGive(s_sample_lock);
 		}
 
+		/* 2026-11-27 wedge hunt (allocator-forensics.md §6.2): internal-heap
+		 * integrity probe every cycle. Single-digit ms under the heap
+		 * spinlock at a 60 s cadence (HEAP_TASK_TRACKING stays off — the
+		 * fb099b6 livelock lesson). On corruption it aborts with the
+		 * exact block address and shape, which names the writer class. */
+		heap_caps_check_integrity(MALLOC_CAP_INTERNAL, true);
+
 		vTaskDelay(pdMS_TO_TICKS(STACK_MONITOR_PERIOD_MS));
 	}
 }

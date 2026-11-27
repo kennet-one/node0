@@ -29,7 +29,13 @@ static void *keemash_mbedtls_calloc(size_t n, size_t size)
     }
     const size_t bytes = n * size;
     if (bytes >= 8192) {
-        return heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        /* PSRAM preferred, internal fallback (P1, allocator-forensics 2026-11-27):
+         * a hard SPIRAM-only requirement turns PSRAM pressure into
+         * ssl_setup/handshake failures (-0x008D) and drives rarely-exercised
+         * teardown paths (evidence: 2026-11-27 04:49:09). */
+        return heap_caps_calloc_prefer(n, size, 2,
+                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                       MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
     return heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 }
