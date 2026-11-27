@@ -24,7 +24,7 @@ dependencies:
       type: idf
     version: 6.0.1
   keemash_mesh_core:
-    component_hash: fc6af87fbd828797d8076185aece121a54e7aaed0e6fdbc8dcd174e84cd534b3
+    component_hash: 9bfcaff3359593ec21ef9518cfe7b3086f2c5e9e70541e3a2a2c7d70aef1563e
     dependencies:
     - name: idf
       version: '>=6.0.1,<6.1'
@@ -36,7 +36,7 @@ dependencies:
       git: https://github.com/kennet-one/keemash_core.git
       path: .
       type: git
-    version: 5bac47983637f03236561a70b429bdd216fb6376
+    version: 36df70c2cc551d66d7cbaf06f0dbf93bd2dcdf0c
   livekit/nanopb:
     component_hash: 6a1682f4de30d155d0ec14552e482875f295df75af1740f687fd88198cd19f48
     dependencies: []
@@ -47,6 +47,6 @@ dependencies:
 direct_dependencies:
 - espressif/mdns
 - keemash_mesh_core
-manifest_hash: 7ea0de96681c8f105911f2479602c0b9791c51b915f675a45dbccf1f3032cb53
+manifest_hash: cc96d6538e22e6aae48d7ed59762e685aadf3deddb0184d6a91827dd3e8dbe75
 target: esp32s3
 version: 3.0.0
