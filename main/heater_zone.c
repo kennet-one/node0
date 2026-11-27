@@ -1,4 +1,5 @@
 #include "heater_zone.h"
+#include "fleet_snapshot.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
@@ -77,8 +78,9 @@ static unsigned long long mac_number(const uint8_t mac[6])
 void heater_zone_node(const uint8_t mac[6], const char *tag, bool valid, uint32_t uptime)
 {
     if (!mac) return;
+    fleet_node_t fleet = {0};
     mesh_v2_root_stats_t stats = {0};
-    (void)mesh_v2_root_stats_for_mac(mac, &stats);
+    if (fleet_snapshot_find(mac, &fleet)) stats = fleet.stats;
     uint64_t now = now_ms();
     portENTER_CRITICAL(&s_lock);
     if (tag && strcmp(tag, "Kheater") == 0) {
@@ -113,8 +115,9 @@ void heater_zone_node(const uint8_t mac[6], const char *tag, bool valid, uint32_
 void heater_zone_sensor(const uint8_t mac[6], const mesh_v2_sensor_snapshot_payload_t *packet)
 {
     if (!mac || !packet || packet->count > MESH_V2_SENSOR_MAX_ENTRIES) return;
+    fleet_node_t fleet = {0};
     mesh_v2_root_stats_t stats = {0};
-    (void)mesh_v2_root_stats_for_mac(mac, &stats);
+    if (fleet_snapshot_find(mac, &fleet)) stats = fleet.stats;
     uint64_t now = now_ms(), wall = wall_ms();
     portENTER_CRITICAL(&s_lock);
     if (!s.binding.enabled || memcmp(mac, s.binding.source, 6)) {
@@ -294,8 +297,9 @@ static void zone_task(void *arg)
         portEXIT_CRITICAL(&s_lock);
         if (!b.revision) continue;
         mesh_v2_root_stats_t target = {0}, source = {0};
-        (void)mesh_v2_root_stats_for_mac(b.target, &target);
-        if (b.enabled) (void)mesh_v2_root_stats_for_mac(b.source, &source);
+        fleet_node_t fleet = {0};
+        if (fleet_snapshot_find(b.target, &fleet)) target = fleet.stats;
+        if (b.enabled && fleet_snapshot_find(b.source, &fleet)) source = fleet.stats;
         uint64_t now = now_ms();
         if (target.node_session_id != node_session || !target.route_up || !target.reliable_ready) {
             applied = false;

@@ -685,6 +685,38 @@ bool log_http_server_find_routable_by_tag(const char *tag, uint8_t mac[6])
 	return true;
 }
 
+void log_http_server_walk_nodes(log_http_node_walk_fn fn, void *ctx)
+{
+	if (!fn) return;
+	/* Two-phase: copy the identity tuples under the table lock, then invoke
+	 * the callback OUTSIDE the critical section (the fleet-snapshot walker
+	 * calls the deep stats API from its callback, which enters the core's
+	 * own critical section — never nest those). */
+	struct {
+		uint8_t mac[6];
+		char tag[16];
+		bool uptime_valid;
+		uint32_t uptime_s;
+	} snap[LOG_HTTP_MAX_NODES];
+	uint32_t count = 0;
+	portENTER_CRITICAL(&s_nodes_lock);
+	for (uint32_t i = 0; i < s_nodes_count && count < LOG_HTTP_MAX_NODES; i++) {
+		memcpy(snap[count].mac, s_nodes[i].mac, 6);
+		strncpy(snap[count].tag, s_nodes[i].tag, sizeof(snap[count].tag) - 1);
+		snap[count].tag[sizeof(snap[count].tag) - 1] = '\0';
+		snap[count].uptime_valid = s_nodes[i].uptime_valid;
+		snap[count].uptime_s = s_nodes[i].uptime_s;
+		count++;
+	}
+	portEXIT_CRITICAL(&s_nodes_lock);
+	for (uint32_t i = 0; i < count; i++) {
+		if (!fn(snap[i].mac, snap[i].tag,
+		        snap[i].uptime_valid, snap[i].uptime_s, ctx)) {
+			break;
+		}
+	}
+}
+
 void log_http_server_command_status(const char *state, const char *owner,
                                     uint32_t command_id, const char *detail)
 {

@@ -53,6 +53,14 @@ typedef struct {
 
 size_t log_http_server_graph_nodes(log_http_graph_node_t *out, size_t capacity);
 
+/* Walk the node table (mac/tag/uptime) under the table lock.
+ * The callback returns false to stop the walk. Used by the fleet snapshot
+ * publisher (2026-11-27 architectural pass: one deep-stats walker). */
+typedef bool (*log_http_node_walk_fn)(const uint8_t mac[6], const char *tag,
+                                     bool uptime_valid, uint32_t uptime_s,
+                                     void *ctx);
+void log_http_server_walk_nodes(log_http_node_walk_fn fn, void *ctx);
+
 #ifdef __cplusplus
 }
 #endif

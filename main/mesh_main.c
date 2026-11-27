@@ -30,6 +30,7 @@
 #include "mesh_sensors_cache.h"
 #include "ota_v3_service.h"
 #include "heater_zone.h"
+#include "fleet_snapshot.h"
 #include "keemash_mesh_network.h"
 #include "mbedtls_alloc.h"
 
@@ -579,6 +580,7 @@ void app_main(void)
 	log_time_vprintf_start();
 	
 	ESP_ERROR_CHECK(nvs_flash_init());
+	fleet_snapshot_start();   /* one deep-stats publisher for hot consumers (arch pass 2026-11-27) */
 	esp_err_t zone_err = heater_zone_init();
 	if (zone_err != ESP_OK) ESP_LOGE("heater_zone", "zone routing unavailable: %s", esp_err_to_name(zone_err));
 	ESP_ERROR_CHECK(esp_netif_init());
