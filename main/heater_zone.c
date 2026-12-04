@@ -12,7 +12,14 @@
 #include "nvs.h"
 
 #define ANCHORS 16
-#define FRESH_MS 30000U
+/* Zone temperature hold window (2026-12-04, user directive: the Kheater's
+ * internal AHT30 is badly positioned and reads wrong, so the zone must ride
+ * through short source-link blips without handing heating to it. 10 min hold:
+ * mesh session churn / OTA / source reboats (1-3 min) stay invisible; a real
+ * long outage still falls back to internal after the window. Keep in sync
+ * with CONFIG_KHEATER_EXTERNAL_TEMP_FRESH_MS (Kheater) — the heater expires
+ * the pushed sample by the same wall-clock budget. */
+#define FRESH_MS 600000U
 typedef struct {
     uint32_t version, revision;
     uint8_t target[6], source[6];
