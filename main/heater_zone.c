@@ -174,8 +174,14 @@ void heater_zone_sensor(const uint8_t mac[6], const mesh_v2_sensor_snapshot_payl
             s.invalid_pending = false;
             s.invalid_sent = false;
         } else {
+            /* Flaky source sensor (2026-12-04): one bad entry must NOT
+             * wipe the heater's external temp - the mixer's DHT22
+             * errors intermittently and every bad temp_echo snapshot
+             * HX-wiped the Kheater every 30-60 s (endless ext
+             * oscillation). Keep the last good sample and let the
+             * FRESH_MS staleness deadline do the invalidation: only a
+             * source broken for the whole window falls back. */
             s.sample_pending = false;
-            s.invalid_pending = true;
         }
         break;
     }

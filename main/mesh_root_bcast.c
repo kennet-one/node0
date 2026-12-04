@@ -24,6 +24,8 @@ static const char *TAG = "root_bcast";
 #define COMMAND_RESULT_TIMEOUT_MS \
 	((uint32_t)CONFIG_KEEMASH_REL_ROUTE_GRACE_MS + 15000U)
 
+#define PENDING_STACK_WORDS 4096 /* 2026-12-04: was 3072; see depth probe */
+
 typedef struct {
 	bool used;
 	uint8_t peer[6];
@@ -230,6 +232,15 @@ static void command_feedback(const char *code, const char *owner,
 static void pending_task(void *arg)
 {
 	(void)arg;
+	/* Stack depth probe (2026-12-04 RAM audit): this task chronically
+	 * dug to 36-80 words free on a 3072-word stack (144-320 bytes from
+	 * overflow, months of luck). The deep callee is not statically
+	 * obvious, so log every new depth record; the stack is raised to
+	 * PENDING_STACK_WORDS. */
+	UBaseType_t depth_record = uxTaskGetStackHighWaterMark(NULL);
+	ESP_LOGI(TAG, "cmd_pending stack: %lu words used of %d (boot baseline)",
+		 (unsigned long)(PENDING_STACK_WORDS - depth_record),
+		 PENDING_STACK_WORDS);
 	for (;;) {
 		vTaskDelay(pdMS_TO_TICKS(250));
 		uint32_t now = now_ms();
@@ -249,13 +260,20 @@ static void pending_task(void *arg)
 			command_feedback("TIMEOUT", expired.owner,
 					 expired.command_id, "result timeout");
 		}
+		UBaseType_t hw = uxTaskGetStackHighWaterMark(NULL);
+		if (hw < depth_record) {
+			depth_record = hw;
+			ESP_LOGW(TAG, "cmd_pending stack dig record: %lu words free "
+				 "(%lu used)", (unsigned long)hw,
+				 (unsigned long)(PENDING_STACK_WORDS - hw));
+		}
 	}
 }
 
 static bool ensure_pending_task(void)
 {
 	if (s_pending_task) return true;
-	if (xTaskCreate(pending_task, "cmd_pending", 3072, NULL, 4,
+	if (xTaskCreate(pending_task, "cmd_pending", PENDING_STACK_WORDS, NULL, 4,
 			&s_pending_task) != pdPASS) {
 		s_pending_task = NULL;
 		ESP_LOGE(TAG, "failed to start command result tracker");
