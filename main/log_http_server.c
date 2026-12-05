@@ -164,7 +164,7 @@ typedef struct {
 	uint32_t command_id;
 	char state[16];
 	char owner[16];
-	char detail[48];
+	char detail[128];
 } command_diag_t;
 
 static portMUX_TYPE s_command_diag_lock = portMUX_INITIALIZER_UNLOCKED;
