@@ -209,6 +209,8 @@ static const char *command_owner(const char *payload)
 	    strcmp(payload, "lux_echo") == 0 ||
 	    strcmp(payload, "sens_echo") == 0 ||
 	    starts_with(payload, "mixer.weather:")) return "esp_mixer";
+	if (starts_with(payload, "scope.") ||
+	    strcmp(payload, "system.reboot") == 0) return "esp_scope";
 	return NULL;
 }
 static uint32_t now_ms(void)

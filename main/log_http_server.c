@@ -3291,6 +3291,7 @@ static bool remote_ota_supported_tag(const char *tag)
 	               strcmp(tag, "humidifier") == 0 ||
 	               strcmp(tag, "Kheater") == 0 ||
 	               strcmp(tag, "esp_mixer") == 0 ||
+	               strcmp(tag, "esp_scope") == 0 ||
 	               strcmp(tag, "garland") == 0);
 }
 
