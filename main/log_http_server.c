@@ -115,12 +115,19 @@ static void https_session_event(esp_https_server_user_cb_arg_t *event)
 #define REMOTE_OTA_V2_ACK_TIMEOUT_MS	30000U
 #define REMOTE_OTA_V2_RESYNC_TIMEOUT_MS	45000U
 #define REMOTE_OTA_V2_RESYNC_POLL_MS	1000U
-#define REMOTE_OTA_V2_CHUNK_SIZE	1024U
+#define REMOTE_OTA_V2_CHUNK_SIZE	512U
 /* 2026-11-27: 256 -> 1024. 4x fewer ACK/mutex/WiFi transactions per MB:
  * the per-transaction cost (tx-broker submit, root stats s_lock update per
  * ACK, esp_wifi adapter work) was starving CPU interrupts past the 800 ms
  * INT_WDT during pushes (interrupt WDT panics #28/#29). Protocol cap is
- * MESH_V2_OTA_CHUNK_MAX (1024), accepted by children since v0.9.4. */
+ * MESH_V2_OTA_CHUNK_MAX (1024), accepted by children since v0.9.4.
+ * 2026-12-06: 1024 -> 512 + 12 ms per-chunk pace. On weak links (esp_scope
+ * rtt 65-72 ms) the 1024-byte chunks = 7 reliable frames per message kept
+ * the adapter mutex hot for ~30-60 s stretches until the root went RX-deaf:
+ * the child kept acking, the root heard none of it, both sides hit their
+ * stale windows and the whole relay died mid-image (3 failed pushes).
+ * 512-byte chunks halve the burst, 12 ms lets the mesh RX task drain the
+ * ack backlog between sends. Costs ~25 s per MB - acceptable. */
 #if REMOTE_OTA_V2_CHUNK_SIZE > MESH_V2_OTA_CHUNK_MAX
 	#error "REMOTE_OTA_V2_CHUNK_SIZE exceeds MESH_V2_OTA_CHUNK_MAX"
 #endif
@@ -6381,9 +6388,17 @@ static esp_err_t remote_ota_send_chunks_v2_from_buffer(const uint8_t mac[6],
 	while (pos < len) {
 		/* Pace the chunk loop: back-to-back ACK->send cycles keep the
 		 * esp_wifi adapter mutex hot and starve the mesh RX task
-		 * (interrupt WDT panics 2026-11-27 #26/#27). 2 ms per chunk
-		 * costs ~4 s per 1 MB push and keeps RX breathing. */
-		vTaskDelay(pdMS_TO_TICKS(2));
+		 * (interrupt WDT panics 2026-11-27 #26/#27). 2 ms was not
+		 * enough on weak links: 2026-12-06 esp_scope pushes went
+		 * RX-deaf after 30-60 s of flow and died at their stale
+		 * windows (root kept TX-ing, heard no acks). 12 ms per chunk
+		 * drains the ack backlog between sends and costs ~25 s per
+		 * 1 MB push. 2026-12-06 later: the real killer for weak links
+		 * proved to be ~2 min radio blackouts (bidirectional, no wifi
+		 * events) - the child now rides them out (480 s stale window)
+		 * and the pace mainly buys flow rate between blackouts, so
+		 * 12 -> 3 ms. */
+		vTaskDelay(pdMS_TO_TICKS(3));
 		size_t remain = len - pos;
 		uint32_t chunk_len = (uint32_t)(remain > REMOTE_OTA_V2_CHUNK_SIZE
 		                                ? REMOTE_OTA_V2_CHUNK_SIZE
