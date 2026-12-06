@@ -1,4 +1,5 @@
 #include "log_http_server.h"
+#include "bulk_channel.h"
 #include "fleet_snapshot.h"
 
 #include <stdarg.h>
@@ -8476,6 +8477,50 @@ static esp_err_t http_climate_get(httpd_req_t *req)
 	return err;
 }
 
+static esp_err_t http_bulk_meta_get(httpd_req_t *req)
+{
+	km_bulk_info_t info;
+	uint8_t *tmp = heap_caps_malloc(256 * 1024, MALLOC_CAP_SPIRAM);
+	if (!tmp) {
+		httpd_resp_set_type(req, "application/json");
+		return httpd_resp_send(req, "{\"ok\":false,\"error\":\"no ring\"}",
+		                       HTTPD_RESP_USE_STRLEN);
+	}
+	size_t n = km_bulk_copy(tmp, 256 * 1024, &info);
+	free(tmp);
+	char out[512];
+	snprintf(out, sizeof(out),
+	         "{\"ok\":true,\"type\":%u,\"bytes\":%lu,\"packets\":%lu,"
+	         "\"crc_errors\":%lu,\"seq_holes\":%lu,\"active\":%u,"
+	         "\"src\":\"%02x%02x%02x%02x%02x%02x\",\"age_ms\":%lld,"
+	         "\"sampled\":%lu}",
+	         (unsigned)info.type, (unsigned long)info.bytes,
+	         (unsigned long)info.packets, (unsigned long)info.crc_errors,
+	         (unsigned long)info.seq_holes, (unsigned)info.active,
+	         info.src[0], info.src[1], info.src[2], info.src[3],
+	         info.src[4], info.src[5],
+	         (esp_timer_get_time() - info.updated_us) / 1000,
+	         (unsigned long)n);
+	httpd_resp_set_type(req, "application/json");
+	return httpd_resp_send(req, out, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t http_bulk_data_get(httpd_req_t *req)
+{
+	uint8_t *tmp = heap_caps_malloc(256 * 1024, MALLOC_CAP_SPIRAM);
+	if (!tmp)
+		return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, NULL);
+	km_bulk_info_t info;
+	size_t n = km_bulk_copy(tmp, 256 * 1024, &info);
+	httpd_resp_set_type(req, "application/octet-stream");
+	char len_hdr[32];
+	snprintf(len_hdr, sizeof(len_hdr), "%lu", (unsigned long)info.bytes);
+	httpd_resp_set_hdr(req, "X-Bulk-Bytes", len_hdr);
+	esp_err_t err = httpd_resp_send(req, (const char *)tmp, n);
+	free(tmp);
+	return err;
+}
+
 static esp_err_t register_log_http_handlers(httpd_handle_t server)
 {
 	httpd_uri_t uri_root = {
@@ -8690,11 +8735,29 @@ static esp_err_t register_log_http_handlers(httpd_handle_t server)
 		.user_ctx	= NULL
 	};
 
+	httpd_uri_t uri_bulk_meta = {
+		.uri		= "/bulk/meta",
+		.method		= HTTP_GET,
+		.handler	= http_bulk_meta_get,
+		.user_ctx	= NULL
+	};
+
+	httpd_uri_t uri_bulk_data = {
+		.uri		= "/bulk/data",
+		.method		= HTTP_GET,
+		.handler	= http_bulk_data_get,
+		.user_ctx	= NULL
+	};
+
 	esp_err_t err = httpd_register_uri_handler(server, &uri_root);
 	if (err != ESP_OK) return err;
 	err = httpd_register_uri_handler(server, &uri_log);
 	if (err != ESP_OK) return err;
 	err = httpd_register_uri_handler(server, &uri_log_stream);
+	if (err != ESP_OK) return err;
+	err = httpd_register_uri_handler(server, &uri_bulk_meta);
+	if (err != ESP_OK) return err;
+	err = httpd_register_uri_handler(server, &uri_bulk_data);
 	if (err != ESP_OK) return err;
 	err = httpd_register_uri_handler(server, &uri_tasks);
 	if (err != ESP_OK) return err;

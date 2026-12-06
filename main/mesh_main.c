@@ -17,6 +17,7 @@
 #include "esp_private/wifi_os_adapter.h"
 #include "nvs_flash.h"
 #include "lwip/ip4_addr.h"
+#include "bulk_channel.h"
 
 #include "stack_monitor.h"
 #include "log_http_server.h"
@@ -311,7 +312,7 @@ static esp_err_t node0_apply_static_ip(void)
 /* -------------------------------------------------------------------------- */
 static void mesh_rx_task(void *arg)
 {
-	uint8_t      rx_buf[256];
+	uint8_t      rx_buf[1500];
 	mesh_data_t  data;
 	mesh_addr_t  from;
 	int          flag = 0;
@@ -342,6 +343,17 @@ static void mesh_rx_task(void *arg)
 			continue;
 		}
 
+		/* KM bulk channel: big esp_mesh packets (up to MESH_MPS) from any
+		 * child - waveform views today, raw captures / audio tomorrow.
+		 * Rides the same WiFi tree, V2 control plane untouched. */
+		if (data.size >= KM_BULK_HDR_LEN) {
+			const km_bulk_hdr_t *bh = (const km_bulk_hdr_t *)rx_buf;
+			if (bh->magic == KM_BULK_MAGIC) {
+				km_bulk_rx(from.addr, rx_buf, data.size);
+				continue;
+			}
+		}
+
 		ESP_LOGW(MESH_TAG, "RX rejected non-V2 packet from " MACSTR " len=%u",
 		         MAC2STR(from.addr), (unsigned)data.size);
 	}
@@ -355,6 +367,7 @@ static void mesh_rx_task(void *arg)
 
 static esp_err_t mesh_comm_start(void)
 {
+	km_bulk_init();
 	static bool started = false;
 
 	if (!started) {

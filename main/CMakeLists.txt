@@ -6,7 +6,7 @@ if(NOT EXISTS "${CMAKE_CURRENT_LIST_DIR}/${NODE0_HTTPS_CERT}" OR
     message(FATAL_ERROR "Missing node0 HTTPS cert/key in main/certs. Generate node0_https_servercert.pem and node0_https_prvtkey.pem before building.")
 endif()
 
-idf_component_register(SRCS "mesh_main.c"
+idf_component_register(SRCS "mesh_main.c" "bulk_channel.c"
                         "fleet_snapshot.c"
                         "mbedtls_alloc.c"
                         "mesh_root_bcast.c"
