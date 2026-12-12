@@ -332,8 +332,13 @@ static void mesh_rx_task(void *arg)
 			continue;
 		}
 
-		/* TCP-over-mesh phase 2: eth frames (netif plane) vs V2/bulk (BIN) */
-		if (data.proto == MESH_PROTO_AP || data.proto == MESH_PROTO_STA) {
+		/* TCP-over-mesh phase 2: IP frames tunnel INSIDE BIN packets
+		 * (KM magic prefix) — demux BEFORE the V2 branch. The raw
+		 * MESH_PROTO_AP/STA plane is libmesh's internal IP feature
+		 * and corrupts under load (13.12, coredumps on the scope);
+		 * it must never carry netif frames on the wire. */
+		if (data.proto == MESH_PROTO_BIN && data.size >= 16 &&
+		    rx_buf[0] == 0x4B && rx_buf[1] == 0x4D) {
 			km_netif_rx(&from, &data);
 			continue;
 		}
