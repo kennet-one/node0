@@ -18,6 +18,7 @@
 #include "nvs_flash.h"
 #include "lwip/ip4_addr.h"
 #include "bulk_channel.h"
+#include "km_mesh_netif.h"
 
 #include "stack_monitor.h"
 #include "log_http_server.h"
@@ -331,6 +332,12 @@ static void mesh_rx_task(void *arg)
 			continue;
 		}
 
+		/* TCP-over-mesh phase 2: eth frames (netif plane) vs V2/bulk (BIN) */
+		if (data.proto == MESH_PROTO_AP || data.proto == MESH_PROTO_STA) {
+			km_netif_rx(&from, &data);
+			continue;
+		}
+
 		if (data.size < sizeof(mesh_pkt_hdr_t)) {
 			ESP_LOGW(MESH_TAG, "RX too short: %d bytes", data.size);
 			continue;
@@ -489,7 +496,8 @@ static void mesh_event_handler(void *arg,
 #else
 			ESP_ERROR_CHECK_WITHOUT_ABORT(node0_restart_dhcp_client());
 #endif
-
+			/* TCP-over-mesh phase 2: mesh AP netif + DHCP + NAPT */
+			(void)km_netif_root_start();
 		}
 		mesh_comm_start();
 	}
