@@ -25,13 +25,17 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lwip/ip4_addr.h"
+#include "lwip/prot/ip.h"
 #include "dhcpserver/dhcpserver.h"
 #include "nvs.h"
 #if IP_NAPT
 #include "lwip/lwip_napt.h"
 #endif
 
-#define KM_NETIF_MTU      1458   /* MESH_MPS 1472 - 14B eth header */
+/* Full-size frames died at tunnel_send (2026-12-13): eth 14B + MTU
+ * 1458 = 1472B frame + 2B magic = 1474 > esp_mesh_send cap 1472.
+ * MTU 1454 -> eth 1468 + 2 = 1470 = exact fit. */
+#define KM_NETIF_MTU      1454
 #define KM_RTBL_ENTRIES   50     /* CONFIG_MESH_ROUTE_TABLE_SIZE */
 
 static const char *TAG = "km_netif";
@@ -50,6 +54,7 @@ typedef struct km_netif_driver {
 static esp_netif_t *s_netif_ap  = NULL;   /* root: mesh-side AP netif   */
 static esp_netif_t *s_netif_sta = NULL;   /* child: mesh-side STA netif */
 static bool s_is_root = false;
+static uint8_t s_own_mac[6];              /* km netif MAC (answers ARP) */
 
 /* V2 root identity: once known, child TX routes frames P2P straight to
  * the root MAC — the same esp_mesh_send(MESH_DATA_P2P) path the V2
@@ -279,6 +284,7 @@ esp_err_t km_netif_root_start(void)
 
     uint8_t ap_mac[6];
     esp_wifi_get_mac(WIFI_IF_AP, ap_mac);
+    memcpy(s_own_mac, ap_mac, sizeof(s_own_mac));
     esp_netif_set_mac(s_netif_ap, ap_mac);
     esp_netif_action_start(s_netif_ap, NULL, 0, NULL);
     esp_err_t ap_mtu = esp_netif_set_mtu(s_netif_ap, KM_NETIF_MTU);
@@ -288,6 +294,28 @@ esp_err_t km_netif_root_start(void)
 
 #if IP_NAPT
     ip_napt_enable(k_mesh_subnet.ip.addr, 1);
+#endif
+#if IP_NAPT && IP_NAPT_PORTMAP
+    /* Landlord-router constraint (2026-12-13): the rental router
+     * blocks client-to-client relaying, so LAN clients reach tunnel
+     * children through the ROOT's own external IP via NAPT port
+     * mapping: laptop -> 192.168.1.50:19443 -> 10.0.0.2:19443. */
+    {
+        esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        esp_netif_ip_info_t ip;
+        if (sta && esp_netif_get_ip_info(sta, &ip) == ESP_OK &&
+            ip.ip.addr != 0) {
+            u8_t pm = ip_portmap_add(IP_PROTO_TCP, ip.ip.addr, 19443,
+                                     ESP_IP4TOADDR(10, 0, 0, 2), 19443);
+            if (pm == 1)
+                ESP_LOGI(TAG, "portmap TCP 19443 -> 10.0.0.2:19443");
+            else
+                ESP_LOGW(TAG, "portmap 19443 add failed rc=%u (non-fatal)",
+                         (unsigned)pm);
+        } else {
+            ESP_LOGW(TAG, "portmap: no STA ip yet (non-fatal)");
+        }
+    }
 #endif
     ESP_LOGI(TAG, "mesh AP netif up: 10.0.0.1/16, DHCP + NAPT, MTU %d",
              KM_NETIF_MTU);
@@ -426,6 +454,37 @@ void km_netif_rx(mesh_addr_t *from, mesh_data_t *data)
     ESP_LOGI(TAG, "KMIP rx len=%u ethdst=%02x%02x%02x%02x%02x%02x",
              (unsigned)len, frame[0], frame[1], frame[2],
              frame[3], frame[4], frame[5]);
+
+    /* Deterministic ARP responder (2026-12-13): lwIP's etharp_input
+     * answered only ~1 of 15 tunneled requests in live testing (the
+     * ICMP/TCP paths worked, so injection is fine; the etharp for_us
+     * decision is not reliable on this synthetic AP netif). Answer
+     * requests for our own tunnel IP right here, from the rx demux;
+     * the frame is still passed to lwIP below so its etharp table
+     * keeps learning the child's mapping. */
+    if (s_is_root && from && len >= 42 &&
+        (frame[12] << 8 | frame[13]) == 0x0806 &&
+        (frame[14 + 6] << 8 | frame[14 + 7]) == 0x0001) {
+        const uint8_t *tip = frame + 14 + 24;
+        if (memcmp(tip, &k_mesh_subnet.ip.addr, 4) == 0) {
+            uint8_t rep[42];
+            memcpy(rep, frame + 14 + 8, 6);       /* eth dst = sender  */
+            memcpy(rep + 6, s_own_mac, 6);        /* eth src = us      */
+            rep[12] = 0x08; rep[13] = 0x06;       /* ethertype ARP     */
+            static const uint8_t hdr[8] = { 0x00, 0x01, 0x08, 0x00,
+                                            0x06, 0x04, 0x00, 0x02 };
+            memcpy(rep + 14, hdr, 8);             /* reply opcode      */
+            memcpy(rep + 22, s_own_mac, 6);       /* sha = us           */
+            memcpy(rep + 28, tip, 4);             /* spa = 10.0.0.1     */
+            memcpy(rep + 32, frame + 14 + 8, 6);  /* tha = sender       */
+            memcpy(rep + 38, frame + 14 + 14, 4); /* tpa = sender ip    */
+            esp_err_t e = tunnel_send(from->addr, rep, sizeof(rep));
+            ESP_LOGI(TAG, "ARP fast-reply to %02x%02x%02x%02x%02x%02x "
+                     "err=%s", from->addr[0], from->addr[1],
+                     from->addr[2], from->addr[3], from->addr[4],
+                     from->addr[5], esp_err_to_name(e));
+        }
+    }
 
     /* CRITICAL (crash-loop 2026-12-12, coredump: panic in libmesh task,
      * esp_psram_check_ptr_addr, reset_reason=4): wlanif_input ->

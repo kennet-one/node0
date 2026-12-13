@@ -2,3 +2,7 @@ CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 # CONFIG_MESH_ENABLE_PS is not set
 # CONFIG_KEEMASH_V2_COMPAT_TUNNEL_ENABLE is not set
 # CONFIG_NODE0_LOSSLESS_DEBUG_ENABLE is not set
+# 2026-12-13: tcpip task stack 3072 -> 8192 — the KMIP tunnel's rx/tx
+# path (esp_netif_receive + DHCP + km_tx esp_mesh_send) overflowed 3072
+# and killed the root with a silent stack-overflow reboot every ~2 min.
+CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=8192
