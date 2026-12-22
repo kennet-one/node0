@@ -312,6 +312,15 @@ esp_err_t km_netif_root_start(void)
             else
                 ESP_LOGW(TAG, "portmap 19443 add failed rc=%u (non-fatal)",
                          (unsigned)pm);
+            /* flight-recorder stream (scope_flight.c KMFL1): the Pi ring
+             * recorder connects here, same landlord-router workaround */
+            pm = ip_portmap_add(IP_PROTO_TCP, ip.ip.addr, 8100,
+                                ESP_IP4TOADDR(10, 0, 0, 2), 8100);
+            if (pm == 1)
+                ESP_LOGI(TAG, "portmap TCP 8100 -> 10.0.0.2:8100");
+            else
+                ESP_LOGW(TAG, "portmap 8100 add failed rc=%u (non-fatal)",
+                         (unsigned)pm);
         } else {
             ESP_LOGW(TAG, "portmap: no STA ip yet (non-fatal)");
         }
