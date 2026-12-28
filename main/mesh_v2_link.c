@@ -303,11 +303,11 @@ void keemash_mesh_root_on_control_ex(
 	uint8_t kind, uint32_t command_id, uint8_t status, const char *text,
 	const mesh_v2_operation_id_t *operation_id)
 {
-	(void)node_session;
 	if (kind == MESH_V2_CONTROL_RESULT) {
 		mesh_root_command_result_operation(peer, root_session, command_id,
 						   status, text, operation_id);
 	} else if (kind == MESH_V2_CONTROL_EVENT) {
+		heater_climate_cache_event(peer, node_session, text);
 		uint8_t mixer_mac[6] = {0};
 		bool from_mixer = mesh_v2_root_find_lossless_by_tag(
 			"esp_mixer", mixer_mac, MESH_V2_CAP_TYPED_CONTROL) &&

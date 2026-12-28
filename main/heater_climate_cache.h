@@ -4,9 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Passive cache of Kheater climate command results seen at the mesh root.
-// Fills from HC1/HP1/HZ1 texts arriving through mesh_root_command_result and
-// optionally self-polls Kheater when the desktop app is not polling.
+// HC1 events and HC1/HP1 command results come from the heater.
+// The zone binding comes directly from the root, never from a heater poll.
 
 #define HEATER_CLIMATE_INVALID (32767)
 
@@ -45,6 +44,7 @@ typedef struct {
 } heater_zone_sample_t;
 
 void heater_climate_cache_init(void);
+void heater_climate_cache_event(const uint8_t peer[6], uint32_t session, const char *text);
 void heater_climate_cache_on_result_text(const char *text);
 /* Called next to on_result_text with the result metadata, so the self-poll
  * rotation can stop polling streams the node answers 'unsupported' to. */

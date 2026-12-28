@@ -511,7 +511,7 @@ void mesh_root_command_result_operation(
 	uint8_t status, const char *text,
 	const mesh_v2_operation_id_t *operation_id)
 {
-	heater_climate_cache_on_result_text(text);
+	if (heater_zone_is_heater(peer)) heater_climate_cache_on_result_text(text);
 	heater_climate_cache_note_result(command_id, status, text);
 	mesh_sensors_cache_on_result(peer, command_id, status, text);
 	heater_zone_result(peer, root_session, command_id, status);

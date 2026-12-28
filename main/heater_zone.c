@@ -1,4 +1,5 @@
 #include "heater_zone.h"
+#include "heater_zone_clock.h"
 #include "fleet_snapshot.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -11,7 +12,6 @@
 #include "freertos/task.h"
 #include "nvs.h"
 
-#define ANCHORS 16
 /* Zone temperature hold window (2026-12-04, user directive: the Kheater's
  * internal AHT30 is badly positioned and reads wrong, so the zone must ride
  * through short source-link blips without handing heating to it. 10 min hold:
@@ -26,19 +26,11 @@ typedef struct {
     uint8_t enabled, reserved[3];
 } binding_t;
 typedef struct {
-    bool used, anchor_valid;
-    uint8_t mac[6];
-    uint32_t session;
-    int64_t boot_upper_ms;
-    uint64_t updated_ms;
-    uint8_t confirmations;
-} anchor_t;
-typedef struct {
     binding_t binding;
-    anchor_t anchors[ANCHORS];
+    heater_zone_clock_t clock;
     uint8_t heater_mac[6];
-    bool known, applied, sample_pending, invalid_pending, invalid_sent;
-    uint32_t applied_session, config_id, config_root_session;
+    bool known, applied, sample_pending, invalid_sent;
+    uint32_t applied_session, config_id, config_root_session, previous_id;
     uint32_t sample_session, generation;
     uint64_t epoch_ms, last_sample_ms;
     int32_t temperature;
@@ -94,28 +86,8 @@ void heater_zone_node(const uint8_t mac[6], const char *tag, bool valid, uint32_
         memcpy(s.heater_mac, mac, 6);
         s.known = true;
     }
-    if (valid && stats.node_session_id && stats.route_up) {
-        anchor_t *a = NULL;
-        for (unsigned i = 0; i < ANCHORS; ++i)
-            if (s.anchors[i].used && !memcmp(mac, s.anchors[i].mac, 6)) { a = &s.anchors[i]; break; }
-        if (!a) for (unsigned i = 0; i < ANCHORS; ++i)
-            if (!s.anchors[i].used) { a = &s.anchors[i]; break; }
-        if (a) {
-            int64_t upper = (int64_t)now - (int64_t)uptime * 1000;
-            if (!a->used || a->session != stats.node_session_id) {
-                *a = (anchor_t){ .used = true, .session = stats.node_session_id, .boot_upper_ms = upper };
-                memcpy(a->mac, mac, 6);
-            }
-            if (a->updated_ms && now - a->updated_ms >= 4000 &&
-                upper >= a->boot_upper_ms - 1000 && upper <= a->boot_upper_ms + 1000) {
-                if (a->confirmations < 2) ++a->confirmations;
-            } else if (upper < a->boot_upper_ms - 1000) a->confirmations = 0;
-            /* Never move a boot-time anchor forward because a heartbeat was delayed. */
-            if (upper < a->boot_upper_ms) a->boot_upper_ms = upper;
-            a->anchor_valid = true;
-            a->updated_ms = now;
-        }
-    }
+    if (valid && stats.route_up && s.binding.enabled && !memcmp(mac, s.binding.source, 6))
+        zone_clock_observe(&s.clock, stats.node_session_id, now, uptime);
     portEXIT_CRITICAL(&s_lock);
 }
 
@@ -131,19 +103,17 @@ void heater_zone_sensor(const uint8_t mac[6], const mesh_v2_sensor_snapshot_payl
         portEXIT_CRITICAL(&s_lock);
         return;
     }
-    const anchor_t *a = NULL;
-    for (unsigned i = 0; i < ANCHORS; ++i)
-        if (s.anchors[i].used && !memcmp(mac, s.anchors[i].mac, 6)) { a = &s.anchors[i]; break; }
-    bool trustworthy = a && a->anchor_valid && a->confirmations >= 2 && a->session == stats.node_session_id &&
+    const heater_zone_clock_t *a = &s.clock;
+    unsigned confirmations = zone_clock_confirmations(a);
+    bool trustworthy = confirmations >= 2 && a->session == stats.node_session_id &&
         stats.route_up && stats.reliable_ready && stats.ack_age_ms < 15000 &&
         stats.rtt_ms <= 1000 && now - a->updated_ms < 30000 && wall >= 1700000000000ULL;
     s.sample_checks++;
-    s.sample_reject = !a ? 1 : a->confirmations < 2 ? 2 : !trustworthy ? 3 : 0;
+    s.sample_reject = !a->count ? 1 : confirmations < 2 ? 2 : !trustworthy ? 3 : 0;
     int64_t sample_mono = 0;
     if (trustworthy) {
         /* Resolve the 32-bit sample uptime near the current uptime (wrap every 49 days). */
-        int64_t current_uptime = (int64_t)now - a->boot_upper_ms;
-        int32_t delta = (int32_t)(packet->sample_uptime_ms - (uint32_t)current_uptime);
+        int32_t delta = zone_clock_delta(a, now, packet->sample_uptime_ms);
         s.sample_delta = delta;
         sample_mono = (int64_t)now + delta - 5000; /* conservative clock/transport allowance */
         trustworthy = delta <= 1000 && delta > -(int32_t)(FRESH_MS - 5000);
@@ -164,24 +134,14 @@ void heater_zone_sensor(const uint8_t mac[6], const mesh_v2_sensor_snapshot_payl
         }
         valid = valid && value >= -4000 && value <= 8000;
         if (trustworthy && !valid) s.sample_reject = 5;
-        s.sample_session = stats.node_session_id;
-        s.generation = packet->generation;
-        s.last_sample_ms = now;
         if (valid) {
+            s.sample_session = stats.node_session_id;
+            s.generation = packet->generation;
+            s.last_sample_ms = now;
             s.temperature = (int32_t)value;
             s.epoch_ms = wall - (uint64_t)((int64_t)now - sample_mono);
             s.sample_pending = true;
-            s.invalid_pending = false;
             s.invalid_sent = false;
-        } else {
-            /* Flaky source sensor (2026-12-04): one bad entry must NOT
-             * wipe the heater's external temp - the mixer's DHT22
-             * errors intermittently and every bad temp_echo snapshot
-             * HX-wiped the Kheater every 30-60 s (endless ext
-             * oscillation). Keep the last good sample and let the
-             * FRESH_MS staleness deadline do the invalidation: only a
-             * source broken for the whole window falls back. */
-            s.sample_pending = false;
         }
         break;
     }
@@ -205,20 +165,17 @@ bool heater_zone_command(const uint8_t target[6], const char *text, char *out,
     known = (s.known && !memcmp(target, s.heater_mac, 6)) ||
         (binding.revision && !memcmp(target, binding.target, 6));
     portEXIT_CRITICAL(&s_lock);
-    if (!known) goto done;
+    if (!known || !s_task) goto done;
     if (!strcmp(text, "heater.source.debug?")) {
         uint64_t now = now_ms();
         portENTER_CRITICAL(&s_lock);
-        const anchor_t *a = NULL;
-        for (unsigned i = 0; i < ANCHORS; ++i)
-            if (s.anchors[i].used && !memcmp(s.anchors[i].mac, s.binding.source, 6)) {
-                a = &s.anchors[i]; break;
-            }
-        snprintf(out, size, "HZD checks=%lu reject=%u confirmations=%u anchor_age=%lu delta=%ld pending=%u err=%ld",
-            (unsigned long)s.sample_checks, s.sample_reject, a ? a->confirmations : 0,
-            (unsigned long)(a ? now - a->updated_ms : UINT32_MAX),
-            (long)s.sample_delta, s.sample_pending, (long)s.last_error);
+        zone_state_t snapshot = s;
         portEXIT_CRITICAL(&s_lock);
+        const heater_zone_clock_t *a = &snapshot.clock;
+        snprintf(out, size, "HZD checks=%lu reject=%u confirmations=%u anchor_age=%lu delta=%ld pending=%u err=%ld",
+            (unsigned long)snapshot.sample_checks, snapshot.sample_reject, zone_clock_confirmations(a),
+            (unsigned long)(a->count ? now - a->updated_ms : UINT32_MAX),
+            (long)snapshot.sample_delta, snapshot.sample_pending, (long)snapshot.last_error);
         *error = ESP_OK;
         xSemaphoreGive(s_config_lock);
         return true;
@@ -251,10 +208,11 @@ bool heater_zone_command(const uint8_t target[6], const char *text, char *out,
         portENTER_CRITICAL(&s_lock);
         s.binding = next;
         s.applied = s.sample_pending = false;
-        s.invalid_pending = false;
+        s.clock = (heater_zone_clock_t){0};
+        s.sample_checks = s.sample_reject = 0;
         s.invalid_sent = false;
         s.last_sample_ms = 0;
-        s.config_id = 0;
+        s.config_id = s.previous_id = 0;
         s.last_error = ESP_OK;
         portEXIT_CRITICAL(&s_lock);
         xTaskNotifyGive(s_task);
@@ -276,14 +234,57 @@ done:
     return true;
 }
 
+bool heater_zone_snapshot(heater_zone_sample_t *out)
+{
+    portENTER_CRITICAL(&s_lock);
+    binding_t b = s.binding;
+    bool applied = s.applied;
+    int32_t error = s.last_error;
+    portEXIT_CRITICAL(&s_lock);
+    *out = (heater_zone_sample_t){ .valid = b.revision != 0, .saved = b.revision != 0,
+        .applied = applied, .revision = b.revision, .enabled = b.enabled,
+        .error = error, .updated_ms = now_ms() };
+    snprintf(out->source_mac, sizeof(out->source_mac), "%012llx", mac_number(b.source));
+    return out->valid;
+}
+
+bool heater_zone_is_heater(const uint8_t mac[6])
+{
+    if (!mac) return false;
+    portENTER_CRITICAL(&s_lock);
+    bool match = s.binding.revision ? !memcmp(s.binding.target, mac, 6) :
+        (s.known && !memcmp(s.heater_mac, mac, 6));
+    portEXIT_CRITICAL(&s_lock);
+    return match;
+}
+
+void heater_zone_report(const uint8_t peer[6], uint32_t node_session,
+                        const heater_climate_sample_t *report)
+{
+    uint8_t source[6] = {0};
+    if (!node_session || !report->revision ||
+        (report->zone_enabled && !parse_mac(report->source_mac, source))) return;
+    portENTER_CRITICAL(&s_lock);
+    if (node_session == s.applied_session && !memcmp(peer, s.binding.target, 6) &&
+        report->revision == s.binding.revision && report->zone_enabled == s.binding.enabled &&
+        !memcmp(source, s.binding.source, 6) && !s.applied) {
+        s.applied = true;
+        s.config_id = s.previous_id = 0;
+        s.last_error = ESP_OK;
+    }
+    portEXIT_CRITICAL(&s_lock);
+}
+
 void heater_zone_result(const uint8_t peer[6], uint32_t session, uint32_t id, uint8_t status)
 {
     portENTER_CRITICAL(&s_lock);
-    if (id && id == s.config_id && session == s.config_root_session &&
+    if (id && (id == s.config_id || (id == s.previous_id && status == MESH_V2_CONTROL_STATUS_OK)) &&
+        session == s.config_root_session &&
         !memcmp(peer, s.binding.target, 6)) {
         s.applied = status == MESH_V2_CONTROL_STATUS_OK;
         s.last_error = s.applied ? ESP_OK : ESP_FAIL;
         s.config_id = 0;
+        if (s.applied) s.previous_id = 0;
     }
     portEXIT_CRITICAL(&s_lock);
 }
@@ -303,7 +304,7 @@ static void zone_task(void *arg)
         int32_t temperature;
         portENTER_CRITICAL(&s_lock);
         b = s.binding; applied = s.applied; node_session = s.applied_session;
-        pending = s.sample_pending; invalid = s.invalid_pending;
+        pending = s.sample_pending; invalid = false;
         invalid_sent = s.invalid_sent;
         source_session = s.sample_session; generation = s.generation;
         epoch = s.epoch_ms; temperature = s.temperature; last_sample = s.last_sample_ms;
@@ -314,6 +315,9 @@ static void zone_task(void *arg)
         if (fleet_snapshot_find(b.target, &fleet)) target = fleet.stats;
         if (b.enabled && fleet_snapshot_find(b.source, &fleet)) source = fleet.stats;
         uint64_t now = now_ms();
+        /* A shallow fleet snapshot has no session. Do not lose the in-flight
+         * configuration and pending measurement for a single busy lock. */
+        if (!target.node_session_id && target.route_up) continue;
         if (target.node_session_id != node_session || !target.route_up || !target.reliable_ready) {
             applied = false;
             portENTER_CRITICAL(&s_lock);
@@ -322,9 +326,9 @@ static void zone_task(void *arg)
                 continue;
             }
             s.applied = false;
-            if (target.node_session_id != node_session) {
+            if (target.node_session_id && target.node_session_id != node_session) {
                 s.applied_session = target.node_session_id;
-                s.config_id = 0;
+                s.config_id = s.previous_id = 0;
                 s.sample_pending = false;
                 s.invalid_sent = false;
                 pending = false;
@@ -343,6 +347,7 @@ static void zone_task(void *arg)
                 portEXIT_CRITICAL(&s_lock);
                 continue;
             }
+            s.previous_id = s.config_root_session == target.root_session_id ? s.config_id : 0;
             s.config_id = id;
             s.config_root_session = target.root_session_id;
             portEXIT_CRITICAL(&s_lock);
@@ -372,7 +377,8 @@ static void zone_task(void *arg)
         if (invalid) {
             if (invalid_sent) continue;
             snprintf(command, sizeof(command), "HX:%08lx", (unsigned long)b.revision);
-        } else if (pending) {
+        } else if (pending && source.node_session_id == source_session &&
+                   source.route_up && source.reliable_ready) {
             uint64_t wall = wall_ms();
             if (wall < epoch || wall - epoch >= FRESH_MS) continue;
             snprintf(command, sizeof(command), "HT:%08lx:%08lx:%08lx:%llu:%ld",
@@ -382,10 +388,10 @@ static void zone_task(void *arg)
         esp_err_t err = mesh_v2_root_send_command(b.target, mesh_v2_root_next_command_id(), command);
         portENTER_CRITICAL(&s_lock);
         if (s.binding.revision == b.revision) s.last_error = err;
-        if (err == ESP_OK && s.binding.revision == b.revision && s.generation == generation) {
+        if (err == ESP_OK && s.binding.revision == b.revision &&
+            s.sample_session == source_session && s.generation == generation) {
             s.sample_pending = false;
-            s.invalid_pending = false;
-            if (invalid) { s.last_sample_ms = 0; s.invalid_sent = true; }
+            if (invalid) s.invalid_sent = true;
         }
         portEXIT_CRITICAL(&s_lock);
         if (invalid) vTaskDelay(pdMS_TO_TICKS(4500));

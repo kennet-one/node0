@@ -10,12 +10,12 @@
 #include "sdkconfig.h"
 
 #include "mesh_root_bcast.h"
+#include "heater_zone.h"
 
 static const char *TAG = "hclim_cache";
 
 #define CLIM_SELF_POLL_MS (45000U)
 #define CLIM_RELAY_POLL_MS (120000U)
-#define CLIM_ZONE_POLL_MS (120000U)
 #define CLIM_TICK_MS (10000U)
 #define CLIM_INFLIGHT_MS (30000U)
 #define CLIM_TASK_STACK (4096)
@@ -23,12 +23,11 @@ static const char *TAG = "hclim_cache";
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static heater_climate_sample_t s_climate;
 static heater_relay_sample_t s_relay;
-static heater_zone_sample_t s_zone;
-static bool s_have_climate, s_have_relay, s_have_zone;
+static bool s_have_climate, s_have_relay;
 static bool s_inflight;
 static uint64_t s_inflight_ms;
 static bool s_task_started;
-static uint8_t s_rr;	// self-poll rotation cursor: 0 climate, 1 relay, 2 zone
+static uint8_t s_rr;	// self-poll rotation cursor: 0 climate, 1 relay
 static uint32_t s_last_cmd_id;	// last self-poll command id (for unsupported match)
 static uint8_t s_last_stream;	// stream of last self-poll command
 static uint8_t s_unsupported;	// bitmask: streams answered 'unsupported'
@@ -81,7 +80,7 @@ static bool token_key_value(const char *token, char *key, size_t key_cap,
 	return (*value)[0] != '\0';
 }
 
-static void parse_hc1(const char *text)
+static void parse_hc1(const char *text, const uint8_t peer[6], uint32_t session)
 {
 	heater_climate_sample_t out;
 	memset(&out, 0, sizeof(out));
@@ -175,8 +174,8 @@ static void parse_hc1(const char *text)
 	portENTER_CRITICAL(&s_lock);
 	s_climate = out;
 	s_have_climate = true;
-	s_inflight = false;
 	portEXIT_CRITICAL(&s_lock);
+	if (peer) heater_zone_report(peer, session, &out);
 }
 
 static void parse_hp1(const char *text)
@@ -221,58 +220,10 @@ static void parse_hp1(const char *text)
 	portEXIT_CRITICAL(&s_lock);
 }
 
-static void parse_hz1(const char *text)
+void heater_climate_cache_event(const uint8_t peer[6], uint32_t session, const char *text)
 {
-	heater_zone_sample_t out;
-	memset(&out, 0, sizeof(out));
-	out.updated_ms = now_ms();
-	int saved = -1, applied = -1, enabled = -1, error = -1;
-	uint32_t rev = 0;
-	char mac_buf[13] = {0};
-	char key[8];
-	const char *val;
-	char buf[40];
-	char work[160];
-	strncpy(work, text, sizeof(work) - 1);
-	work[sizeof(work) - 1] = '\0';
-	char *save = NULL;
-	for (char *tok = strtok_r(work, " \t", &save); tok;
-	     tok = strtok_r(NULL, " \t", &save)) {
-		if (!token_key_value(tok, key, sizeof(key), &val))
-			continue;
-		strncpy(buf, val, sizeof(buf) - 1);
-		buf[sizeof(buf) - 1] = '\0';
-		if (strcmp(key, "saved") == 0)
-			saved = (int)field_i32(buf);
-		else if (strcmp(key, "applied") == 0)
-			applied = (int)field_i32(buf);
-		else if (strcmp(key, "rev") == 0) {
-			if (strlen(buf) == 8 && all_hex(buf, 8))
-				rev = (uint32_t)strtoul(buf, NULL, 16);
-		} else if (strcmp(key, "enabled") == 0)
-			enabled = (int)field_i32(buf);
-		else if (strcmp(key, "source") == 0) {
-			if (strlen(buf) == 12 && all_hex(buf, 12) &&
-			    strcmp(buf, "000000000000") != 0)
-				strncpy(mac_buf, buf, 12);
-		} else if (strcmp(key, "err") == 0)
-			error = (int)field_i32(buf);
-	}
-	if (saved < 0 || saved > 1 || applied < 0 || applied > 1 ||
-	    enabled < 0 || enabled > 1 || error < 0 || rev == 0)
-		return;
-	out.valid = true;
-	out.saved = saved == 1;
-	out.applied = applied == 1;
-	out.enabled = enabled == 1;
-	out.revision = rev;
-	out.error = error;
-	strncpy(out.source_mac, mac_buf, sizeof(out.source_mac) - 1);
-
-	portENTER_CRITICAL(&s_lock);
-	s_zone = out;
-	s_have_zone = true;
-	portEXIT_CRITICAL(&s_lock);
+	if (s_task_started && text && !strncmp(text, "HC1 ", 4) && heater_zone_is_heater(peer))
+		parse_hc1(text, peer, session);
 }
 
 void heater_climate_cache_on_result_text(const char *text)
@@ -280,19 +231,14 @@ void heater_climate_cache_on_result_text(const char *text)
 	if (!text || !s_task_started) return;
 	const char *hc1 = strstr(text, "HC1 ");
 	const char *hp1 = strstr(text, "HP1 ");
-	const char *hz1 = strstr(text, "HZ1 ");
 	if (hc1) {
-		parse_hc1(hc1);
+		parse_hc1(hc1, NULL, 0);
 		return;
 	}
 	if (hp1) {
 		ESP_LOGI(TAG, "hp1 seen: %.80s", text);
 		parse_hp1(hp1);
 		return;
-	}
-	if (hz1) {
-		ESP_LOGI(TAG, "hz1 seen: %.80s", text);
-		parse_hz1(hz1);
 	}
 }
 
@@ -303,18 +249,12 @@ void heater_climate_cache_note_result(uint32_t command_id, uint8_t status,
 	if (!s_task_started || command_id == 0)
 		return;
 	portENTER_CRITICAL(&s_lock);
-	uint32_t mine = s_last_cmd_id;
-	uint8_t stream = s_last_stream;
-	portEXIT_CRITICAL(&s_lock);
-	if (command_id != mine)
-		return;
-	if (text && strcmp(text, "unsupported") == 0) {
-		portENTER_CRITICAL(&s_lock);
-		s_unsupported |= (uint8_t)(1u << stream);
+	if (command_id == s_last_cmd_id) {
 		s_inflight = false;
-		portEXIT_CRITICAL(&s_lock);
-		ESP_LOGW(TAG, "stream %u answered unsupported, self-poll skips it", stream);
+		if (text && strcmp(text, "unsupported") == 0)
+			s_unsupported |= (uint8_t)(1u << s_last_stream);
 	}
+	portEXIT_CRITICAL(&s_lock);
 }
 
 void heater_climate_cache_snapshot(heater_climate_sample_t *out_climate,
@@ -344,12 +284,13 @@ void heater_climate_cache_snapshot(heater_climate_sample_t *out_climate,
 		else memset(out_relay, 0, sizeof(*out_relay));
 	}
 	if (have_relay) *have_relay = s_have_relay;
-	if (out_zone) {
-		if (s_have_zone) *out_zone = s_zone;
-		else memset(out_zone, 0, sizeof(*out_zone));
-	}
-	if (have_zone) *have_zone = s_have_zone;
 	portEXIT_CRITICAL(&s_lock);
+	if (out_zone || have_zone) {
+		heater_zone_sample_t zone;
+		bool valid = heater_zone_snapshot(&zone);
+		if (out_zone) *out_zone = zone;
+		if (have_zone) *have_zone = valid;
+	}
 }
 
 static const char *source_name(int source)
@@ -496,10 +437,8 @@ static void self_poll_tick(void)
 {
 	heater_climate_sample_t cl;
 	heater_relay_sample_t rl;
-	heater_zone_sample_t zn;
-	bool have_c, have_r, have_z;
-	heater_climate_cache_snapshot(&cl, &have_c, &rl, &have_r, &zn,
-				      &have_z);
+	bool have_c, have_r;
+	heater_climate_cache_snapshot(&cl, &have_c, &rl, &have_r, NULL, NULL);
 	uint64_t now = now_ms();
 	portENTER_CRITICAL(&s_lock);
 	bool inflight = s_inflight;
@@ -507,15 +446,15 @@ static void self_poll_tick(void)
 	portEXIT_CRITICAL(&s_lock);
 	if (inflight && since_inflight < CLIM_INFLIGHT_MS) return;
 	/* Rotation: one command per tick; fair even while Kheater is offline
-	 * (each stream still gets its turn). Climate wins by age, relay/zone
+	 * (each stream still gets its turn). Climate wins by age, relay
 	 * refresh on their own windows. */
 	portENTER_CRITICAL(&s_lock);
 	uint8_t unsupported = s_unsupported;
 	portEXIT_CRITICAL(&s_lock);
 	const char *cmd = NULL;
-	uint8_t picked = 3;
-	for (uint8_t k = 0; k < 3 && !cmd; k++) {
-		uint8_t idx = (uint8_t)((s_rr + k) % 3);
+	uint8_t picked = 2;
+	for (uint8_t k = 0; k < 2 && !cmd; k++) {
+		uint8_t idx = (uint8_t)((s_rr + k) % 2);
 		if (unsupported & (1u << idx))
 			continue;
 		switch (idx) {
@@ -527,14 +466,10 @@ static void self_poll_tick(void)
 			if (!have_r || now - rl.updated_ms >= CLIM_RELAY_POLL_MS)
 				cmd = "heater.relay?";
 			break;
-		default:
-			if (!have_z || now - zn.updated_ms >= CLIM_ZONE_POLL_MS)
-				cmd = "heater.source?";
-			break;
 		}
 		if (cmd) {
 			picked = idx;
-			s_rr = (uint8_t)((idx + 1) % 3);
+			s_rr = (uint8_t)((idx + 1) % 2);
 		}
 	}
 	if (!cmd) return;
@@ -567,7 +502,6 @@ void heater_climate_cache_init(void)
 {
 	memset(&s_climate, 0, sizeof(s_climate));
 	memset(&s_relay, 0, sizeof(s_relay));
-	memset(&s_zone, 0, sizeof(s_zone));
 	s_climate.int_temp_m100 = HEATER_CLIMATE_INVALID;
 	s_climate.int_hum_m100 = HEATER_CLIMATE_INVALID;
 	s_climate.ext_temp_m100 = HEATER_CLIMATE_INVALID;
