@@ -3,6 +3,7 @@
 #include "fleet_snapshot.h"
 
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -136,7 +137,7 @@ static void https_session_event(esp_https_server_user_cb_arg_t *event)
 #define LOG_STREAM_HEARTBEAT_MS		10000U
 #define MESH_STREAM_TASK_STACK		6144U
 #define MESH_STREAM_HEARTBEAT_MS	15000U
-#define UI_STREAM_TASK_STACK		2048U
+#define UI_STREAM_TASK_STACK		4096U
 #define UI_STREAM_HEARTBEAT_MS		5000U
 #define UI_TASK_REFRESH_MS		2000U
 #define LOG_LEASE_TASK_STACK		2048U
@@ -411,7 +412,17 @@ static bool remote_ota_target_from_req(httpd_req_t *req, uint8_t mac[6],
 static void remote_ota_normalize_tag_for_mac(const uint8_t mac[6],
                                              char *tag, size_t tag_sz);
 static bool node_route_current(const uint8_t mac[6]);
-static bool remote_ota_v2_supported_for_mac(const uint8_t mac[6]);
+typedef enum {
+	OTA_LINK_PENDING, OTA_LINK_UNSUPPORTED, OTA_LINK_NOT_READY, OTA_LINK_READY
+} ota_link_t;
+static ota_link_t remote_ota_link(const uint8_t mac[6], unsigned attempts);
+static ota_link_t remote_ota_snapshot_link(const uint8_t mac[6]);
+static const char *remote_ota_link_error(ota_link_t link)
+{
+	return link == OTA_LINK_PENDING ? "OTA session snapshot pending" :
+	       link == OTA_LINK_UNSUPPORTED ? "OTA v2 not supported" :
+	       "reliable OTA v2 session not ready";
+}
 static bool ota_v3_busy(void);
 static uint32_t remote_ota_next_op_id(void);
 static esp_err_t remote_ota_send_wait_v2(const uint8_t mac[6], const void *payload,
@@ -456,6 +467,7 @@ typedef struct {
 	uint8_t mac[6];
 	uint8_t op;
 	uint32_t op_id;
+	uint32_t expected_offset;
 	mesh_v2_ota_status_payload_t ack_v2;
 } remote_ota_wait_t;
 
@@ -506,7 +518,16 @@ typedef struct {
 } remote_op_t;
 
 static QueueHandle_t s_remote_op_queue = NULL;
-static volatile bool s_remote_op_active = false;
+static atomic_bool s_remote_op_active;
+
+/* Reserve before enqueue: a worker can dequeue before the sender returns. */
+static bool remote_op_submit(const remote_op_t *op)
+{
+	if (!s_remote_op_queue || atomic_exchange(&s_remote_op_active, true)) return false;
+	if (xQueueSend(s_remote_op_queue, op, 0) == pdTRUE) return true;
+	atomic_store(&s_remote_op_active, false);
+	return false;
+}
 
 static void remote_op_relay(const remote_op_t *op);
 static void remote_op_worker(void *arg);
@@ -2543,18 +2564,28 @@ void log_http_server_remote_ota_status_v2(const uint8_t mac[6],
                                           const mesh_v2_ota_status_payload_t *status,
                                           size_t status_len)
 {
-	(void)status_len;
-	if (!mac || !status) return;
+	if (!mac || !status || status_len < sizeof(*status) ||
+	    status->c.op != MESH_V2_OTA_OP_STATUS) return;
 
 	bool give_ack = false;
 	uint8_t ack_op = (uint8_t)status->c.rsv;
 
 	portENTER_CRITICAL(&s_remote_ota_lock);
 	{
-		if (s_remote_ota_status.target_valid &&
+		bool matches = s_remote_ota_wait.waiting &&
+		               mac_eq(mac, s_remote_ota_wait.mac) &&
+		               status->c.op_id == s_remote_ota_wait.op_id &&
+		               ack_op == s_remote_ota_wait.op;
+		/* All DATA chunks share one operation id. Ignore a delayed OK
+		 * from an earlier chunk; leave forward mismatches for validation. */
+		if (matches && ack_op == MESH_V2_OTA_OP_DATA &&
+		    status->c.status == MESH_V2_OTA_STATUS_OK &&
+		    status->c.offset < s_remote_ota_wait.expected_offset)
+			matches = false;
+		if (matches && s_remote_ota_status.target_valid &&
+		    s_remote_ota_status.state == NODE0_OTA_UPDATING &&
+		    s_remote_ota_status.v2_op_id == status->c.op_id &&
 		    mac_eq(mac, s_remote_ota_status.target_mac)) {
-			s_remote_ota_status.v2_active = true;
-			s_remote_ota_status.v2_op_id = status->c.op_id;
 			s_remote_ota_status.last_status_ms = ms_now();
 			if (status->c.image_size > 0) {
 				s_remote_ota_status.total_bytes = status->c.image_size;
@@ -2584,10 +2615,7 @@ void log_http_server_remote_ota_status_v2(const uint8_t mac[6],
 			}
 		}
 
-		if (s_remote_ota_wait.waiting &&
-		    mac_eq(mac, s_remote_ota_wait.mac) &&
-		    status->c.op_id == s_remote_ota_wait.op_id &&
-		    ack_op == s_remote_ota_wait.op) {
+		if (matches) {
 			s_remote_ota_wait.ack_v2 = *status;
 			s_remote_ota_wait.waiting = false;
 			give_ack = true;
@@ -3541,8 +3569,7 @@ static size_t append_node_v2_json_fields(char *out, size_t cap, size_t pos,
 	                  (unsigned long)st.ping_timeout_count,
 	                  (unsigned long)st.overflow_count,
 	                  (unsigned)st.lost_reason,
-	                  (st.has_gap || (st.lost_reason != 0 && st.tx_unacked > 0))
-	                      ? "true" : "false",
+	                  st.has_gap ? "true" : "false",
 	                  (unsigned long)st.capabilities,
 	                  st.route_up ? "true" : "false",
 	                  (unsigned long)st.route_down_age_ms,
@@ -3557,15 +3584,8 @@ static size_t append_node_health_json_fields(char *out, size_t cap, size_t pos,
                                              uint32_t last_nodeinfo_ms,
                                              uint32_t now)
 {
-	mesh_v2_root_stats_t v2;
-	/* Deep root stats take the reliable-layer lock (100 ms waits); during an
-	 * OTA relay push that lock is held in long bursts and the accumulating
-	 * waits collided with the mesh RX adapter mutex -> interrupt WDT crash
-	 * (2026-11-27 02:49, http_nodes_get vs ota_v3_root chunk push). Serve
-	 * shallow data while any OTA transfer is active. */
 	fleet_node_t fleet_entry = {0};
 	bool has_v2 = mac && fleet_snapshot_find(mac, &fleet_entry);
-	if (has_v2) v2 = fleet_entry.stats;
 	bool remote = mac && !mac_eq(mac, s_local_mac);
 	bool has_nodeinfo = last_nodeinfo_ms != 0;
 	bool has_route_history = last_route_ms != 0;
@@ -3945,8 +3965,8 @@ static size_t append_node_list_entry(char *out, size_t cap, size_t pos,
 	bool telemetry_ready = local || (route_seen && telemetry_fresh);
 	const char *connectivity_state = connectivity_state_name(
 		!local, route_seen, telemetry_fresh, offline);
-	bool loss_active = has_v2 &&
-		(st.has_gap || (st.lost_reason != 0 && st.tx_unacked > 0));
+	/* lost_reason is historical; a new in-flight frame is not a new loss. */
+	bool loss_active = has_v2 && st.has_gap;
 	const char *proto = local ? "local" :
 		(has_v2 && st.reliable_ready) ? "lossless" :
 		(has_v2 && st.tunnel_seen) ? "tunnel" :
@@ -4265,42 +4285,36 @@ static void remote_ota_slot_snapshot(const uint8_t mac[6],
 	}
 }
 
-static size_t append_remote_ota_json_for_mac(char *out, size_t cap, size_t pos,
-                                             const uint8_t mac[6])
+static uint32_t node_table_capabilities_for_mac(const uint8_t mac[6]);
+
+static size_t append_remote_ota_status(char *out, size_t cap, size_t pos,
+                                       const uint8_t mac[6], const char *tag,
+                                       bool target_ok, const char *target_err)
 {
-	uint8_t target_mac[6] = {0};
-	char tag[16] = "node";
-	char target_err[96] = "target node is unknown";
-
-	if (mac) {
-		mac_copy(target_mac, mac);
-	}
-
-	bool target_ok = !mac_eq(target_mac, s_local_mac) &&
-	                 lookup_node_tag(target_mac, tag, sizeof(tag));
-	if (!target_ok && mac_eq(target_mac, s_local_mac)) {
-		strncpy(target_err, "target is local node0", sizeof(target_err) - 1);
-		target_err[sizeof(target_err) - 1] = '\0';
-	}
-	if (target_ok) {
-		remote_ota_normalize_tag_for_mac(target_mac, tag, sizeof(tag));
-	}
-	bool target_supported = target_ok && remote_ota_supported_tag(tag);
-	bool route_ready = target_supported && node_route_current(target_mac);
-	bool telemetry_recent = target_supported &&
-	                        node_has_fresh_telemetry(target_mac, NODEINFO_STALE_MS);
+	/* A route can precede NODEINFO. Never authorize by route or cached tag alone. */
+	bool route_ready = target_ok && node_route_current(mac);
+	bool telemetry_recent = target_ok && node_has_fresh_telemetry(mac, NODEINFO_STALE_MS);
 	bool telemetry_ready = route_ready && telemetry_recent;
-	bool supported = target_supported && route_ready;
-	if (target_ok && target_supported && !route_ready) {
-		strncpy(target_err, "target route not ready", sizeof(target_err) - 1);
-		target_err[sizeof(target_err) - 1] = '\0';
-	} else if (target_ok && target_supported && !telemetry_ready) {
-		strncpy(target_err, "target telemetry stale, resyncing", sizeof(target_err) - 1);
-		target_err[sizeof(target_err) - 1] = '\0';
+	bool known = target_ok && remote_ota_supported_tag(tag);
+	bool pending_tag = target_ok && (!tag[0] || !strcmp(tag, "mesh") || !strcmp(tag, "node"));
+	ota_link_t link = known && route_ready ? remote_ota_snapshot_link(mac) : OTA_LINK_PENDING;
+	bool v2_supported = link == OTA_LINK_READY || link == OTA_LINK_NOT_READY ||
+	                    (known && link == OTA_LINK_PENDING &&
+	                     (node_table_capabilities_for_mac(mac) & MESH_V2_CAP_OTA));
+	bool v2_ready = route_ready && known && link == OTA_LINK_READY;
+	bool supported = v2_ready && s_remote_op_queue && s_remote_ota_ack_sem;
+	const char *fallback_reason = "";
+	if (target_ok && !supported) {
+		if (!route_ready) fallback_reason = "target route not ready";
+		else if (pending_tag) fallback_reason = "waiting for node identity";
+		else if (!known) fallback_reason = "unsupported OTA target";
+		else if (!v2_ready) fallback_reason = remote_ota_link_error(link);
+		else fallback_reason = "remote OTA unavailable";
+		target_err = fallback_reason;
 	}
 
 	char mac_hex[13] = {0};
-	mac_to_hex(target_mac, mac_hex);
+	mac_to_hex(mac, mac_hex);
 
 	remote_ota_status_t status;
 	portENTER_CRITICAL(&s_remote_ota_lock);
@@ -4309,20 +4323,27 @@ static size_t append_remote_ota_json_for_mac(char *out, size_t cap, size_t pos,
 
 	bool target_match = target_ok &&
 	                    status.target_valid &&
-	                    mac_eq(target_mac, status.target_mac);
+	                    mac_eq(mac, status.target_mac);
 	node0_ota_state_t state = target_match ? status.state : NODE0_OTA_IDLE;
 	uint32_t total = target_match ? status.total_bytes : 0;
 	uint32_t written = target_match ? status.written_bytes : 0;
 	const char *last_result = target_match ? status.last_result : "";
 	const char *last_error = target_match ? status.last_error : "";
-	const char *effective_error = (!route_ready && target_ok && target_supported)
+	const char *effective_error = (!supported && target_ok &&
+	                              state != NODE0_OTA_FAILED && state != NODE0_OTA_UPDATING)
 		? target_err : (target_ok ? last_error : target_err);
 	const char *remote_message = target_match ? status.remote_message : "";
+	const char *mode = target_match && status.v2_active ? "v2" : "auto";
+	uint32_t op_id = target_match ? status.v2_op_id : 0;
+	uint32_t chunk_size = target_match && status.v2_chunk_size ?
+	                      status.v2_chunk_size : REMOTE_OTA_V2_CHUNK_SIZE;
+	long last_status_age_ms = target_match ?
+	                          timestamp_age_ms(ms_now(), status.last_status_ms) : -1;
 	char running_label[MESH_OTA_SLOT_LABEL_MAX] = {0};
 	char update_label[MESH_OTA_SLOT_LABEL_MAX] = {0};
 	uint32_t running_size = 0;
 	uint32_t update_size = 0;
-	remote_ota_slot_snapshot(target_mac, running_label, update_label,
+	remote_ota_slot_snapshot(mac, running_label, update_label,
 	                         &running_size, &update_size);
 
 	pos = append_fmt(out, cap, pos,
@@ -4356,7 +4377,48 @@ static size_t append_remote_ota_json_for_mac(char *out, size_t cap, size_t pos,
 	pos = append_json_string(out, cap, pos, effective_error);
 	pos = append_fmt(out, cap, pos, ",\"remote_message\":");
 	pos = append_json_string(out, cap, pos, remote_message);
-	return append_fmt(out, cap, pos, "}");
+	pos = append_fmt(out, cap, pos,
+	                 ",\"mode\":");
+	pos = append_json_string(out, cap, pos, mode);
+	pos = append_fmt(out, cap, pos,
+	                 ",\"v2_supported\":%s,\"v2_ready\":%s,\"session_pending\":%s,"
+	                 "\"op_id\":%lu,\"chunk_size\":%lu,"
+	                 "\"offset\":%lu,\"image_size\":%lu,"
+	                 "\"last_status_age_ms\":%ld,\"fallback_reason\":",
+	                 v2_supported ? "true" : "false",
+	                 v2_ready ? "true" : "false",
+	                 route_ready && (pending_tag || (known && link == OTA_LINK_PENDING)) ? "true" : "false",
+	                 (unsigned long)op_id,
+	                 (unsigned long)chunk_size,
+	                 (unsigned long)written,
+	                 (unsigned long)total,
+	                 last_status_age_ms);
+	pos = append_json_string(out, cap, pos, fallback_reason);
+	pos = append_fmt(out, cap, pos, "}");
+	return pos;
+}
+
+static size_t append_remote_ota_json_for_mac(char *out, size_t cap, size_t pos,
+                                             const uint8_t mac[6])
+{
+	uint8_t target_mac[6] = {0};
+	char tag[16] = "node";
+	char target_err[96] = "target node is unknown";
+
+	if (mac) {
+		mac_copy(target_mac, mac);
+	}
+
+	bool target_ok = mac && !mac_eq(target_mac, s_local_mac) &&
+	                 lookup_node_tag(target_mac, tag, sizeof(tag));
+	if (!target_ok && mac_eq(target_mac, s_local_mac)) {
+		strncpy(target_err, "target is local node0", sizeof(target_err) - 1);
+		target_err[sizeof(target_err) - 1] = '\0';
+	}
+	if (target_ok) {
+		remote_ota_normalize_tag_for_mac(target_mac, tag, sizeof(tag));
+	}
+	return append_remote_ota_status(out, cap, pos, target_mac, tag, target_ok, target_err);
 }
 
 static size_t append_ram_json_fields(char *out, size_t cap, size_t pos,
@@ -4623,14 +4685,37 @@ static uint32_t node_table_capabilities_for_mac(const uint8_t mac[6])
 	return caps;
 }
 
-static bool remote_ota_v2_supported_for_mac(const uint8_t mac[6])
+static ota_link_t remote_ota_classify(const uint8_t mac[6], const mesh_v2_root_stats_t *st)
 {
-	mesh_v2_root_stats_t st;
-	if (!mac || !mesh_v2_root_stats_for_mac(mac, &st)) {
-		return false;
+	if (!st->root_session_id && !st->node_session_id) return OTA_LINK_PENDING;
+	uint32_t caps = st->capabilities | node_table_capabilities_for_mac(mac);
+	if (!(caps & MESH_V2_CAP_OTA)) return OTA_LINK_UNSUPPORTED;
+	return st->reliable_ready && st->route_up ? OTA_LINK_READY : OTA_LINK_NOT_READY;
+}
+
+static ota_link_t remote_ota_link(const uint8_t mac[6], unsigned attempts)
+{
+	/* A busy reliable lock returns shallow stats with no session IDs.
+	 * Yield between try-reads; never wait on the core mutex from httpd. */
+	for (unsigned i = 0; i < attempts; ++i) {
+		if (i) vTaskDelay(1);
+		mesh_v2_root_stats_t st = {0};
+		if (!mesh_v2_root_stats_for_mac(mac, &st)) continue;
+		ota_link_t link = remote_ota_classify(mac, &st);
+		if (link != OTA_LINK_PENDING) return link;
 	}
-	uint32_t caps = st.capabilities | node_table_capabilities_for_mac(mac);
-	return st.reliable_ready && ((caps & MESH_V2_CAP_OTA) != 0);
+	return OTA_LINK_PENDING;
+}
+
+static ota_link_t remote_ota_snapshot_link(const uint8_t mac[6])
+{
+	fleet_node_t node;
+	if (fleet_snapshot_find(mac, &node)) {
+		ota_link_t link = remote_ota_classify(mac, &node.stats);
+		if (link != OTA_LINK_PENDING) return link;
+	}
+	if (remote_op_busy() || ota_v3_busy()) return OTA_LINK_PENDING;
+	return remote_ota_link(mac, 5);
 }
 
 static void remote_ota_clear_wait(void)
@@ -4644,7 +4729,7 @@ static bool remote_ota_v2_wait_ready_for_retry(const uint8_t mac[6])
 {
 	uint32_t start = ms_now();
 	for (;;) {
-		if (node_route_current(mac) && remote_ota_v2_supported_for_mac(mac)) {
+		if (node_route_current(mac) && remote_ota_link(mac, 1) == OTA_LINK_READY) {
 			return true;
 		}
 		if ((uint32_t)(ms_now() - start) >= REMOTE_OTA_V2_RESYNC_TIMEOUT_MS) {
@@ -4761,6 +4846,13 @@ static esp_err_t remote_ota_send_wait_v2(const uint8_t mac[6], const void *paylo
 		return ESP_ERR_INVALID_ARG;
 	}
 
+	uint32_t expected_offset = 0;
+	if (op == MESH_V2_OTA_OP_DATA) {
+		const mesh_v2_ota_data_payload_t *data = payload;
+		if (payload_len < offsetof(mesh_v2_ota_data_payload_t, data))
+			return ESP_ERR_INVALID_SIZE;
+		expected_offset = data->c.offset + data->c.len;
+	}
 	esp_err_t last_err = ESP_ERR_TIMEOUT;
 
 	for (uint32_t attempt = 1; attempt <= REMOTE_OTA_V2_SEND_RETRIES; attempt++) {
@@ -4773,6 +4865,7 @@ static esp_err_t remote_ota_send_wait_v2(const uint8_t mac[6], const void *paylo
 		mac_copy(s_remote_ota_wait.mac, mac);
 		s_remote_ota_wait.op = op;
 		s_remote_ota_wait.op_id = op_id;
+		s_remote_ota_wait.expected_offset = expected_offset;
 		portEXIT_CRITICAL(&s_remote_ota_lock);
 
 #if CONFIG_NODE0_LOSSLESS_DEBUG_ENABLE
@@ -5729,7 +5822,7 @@ static esp_err_t http_ota_v2_debug_post(httpd_req_t *req)
 	if (!node_route_current(target_mac)) {
 		return http_json_error(req, "409 Conflict", "target route not ready");
 	}
-	if (!remote_ota_v2_supported_for_mac(target_mac)) {
+	if (remote_ota_link(target_mac, 16) != OTA_LINK_READY) {
 		return http_json_error(req, "409 Conflict", "target OTA v2 not ready");
 	}
 	if (!s_ota_mutex) {
@@ -6130,7 +6223,7 @@ static esp_err_t http_reboot_remote_post(httpd_req_t *req)
 		copy_tag(op.tag, sizeof(op.tag), target_tag);
 		op.reboot = true;
 
-		if (xQueueSend(s_remote_op_queue, &op, 0) != pdTRUE) {
+		if (!remote_op_submit(&op)) {
 			snprintf(err_msg, sizeof(err_msg), "remote op queue busy");
 			break;
 		}
@@ -6461,110 +6554,8 @@ static esp_err_t http_ota_remote_status_get(httpd_req_t *req)
 	if (target_ok) {
 		remote_ota_normalize_tag_for_mac(mac, tag, sizeof(tag));
 	}
-	bool target_supported = target_ok && remote_ota_supported_tag(tag);
-	bool route_ready = target_supported && node_route_current(mac);
-	bool telemetry_recent = target_supported &&
-	                        node_has_fresh_telemetry(mac, NODEINFO_STALE_MS);
-	bool telemetry_ready = route_ready && telemetry_recent;
-	bool v2_supported = target_supported && remote_ota_v2_supported_for_mac(mac);
-	bool v2_ready = route_ready && v2_supported;
-	bool supported = v2_ready;
-	const char *fallback_reason = "";
-	if (target_ok && target_supported && !route_ready) {
-		strncpy(target_err, "target route not ready", sizeof(target_err) - 1);
-		target_err[sizeof(target_err) - 1] = '\0';
-	} else if (target_ok && target_supported && !telemetry_ready) {
-		strncpy(target_err, "target telemetry stale, resyncing", sizeof(target_err) - 1);
-		target_err[sizeof(target_err) - 1] = '\0';
-	}
-	if (target_supported && route_ready && !v2_supported) {
-		fallback_reason = "reliable OTA v2 session not ready";
-		strncpy(target_err, fallback_reason, sizeof(target_err) - 1);
-		target_err[sizeof(target_err) - 1] = '\0';
-	}
-
-	char mac_hex[13] = {0};
-	mac_to_hex(mac, mac_hex);
-
-	remote_ota_status_t status;
-	portENTER_CRITICAL(&s_remote_ota_lock);
-	status = s_remote_ota_status;
-	portEXIT_CRITICAL(&s_remote_ota_lock);
-
-	bool target_match = target_ok &&
-	                    status.target_valid &&
-	                    mac_eq(mac, status.target_mac);
-	node0_ota_state_t state = target_match ? status.state : NODE0_OTA_IDLE;
-	uint32_t total = target_match ? status.total_bytes : 0;
-	uint32_t written = target_match ? status.written_bytes : 0;
-	const char *last_result = target_match ? status.last_result : "";
-	const char *last_error = target_match ? status.last_error : "";
-	const char *effective_error = (!v2_ready && target_ok && target_supported)
-		? target_err : (target_ok ? last_error : target_err);
-	const char *remote_message = target_match ? status.remote_message : "";
-	const char *mode = target_match && status.v2_active ? "v2" : "auto";
-	uint32_t op_id = target_match ? status.v2_op_id : 0;
-	uint32_t chunk_size = target_match && status.v2_chunk_size ?
-	                      status.v2_chunk_size : REMOTE_OTA_V2_CHUNK_SIZE;
-	long last_status_age_ms = target_match ?
-	                          timestamp_age_ms(ms_now(), status.last_status_ms) : -1;
-	char running_label[MESH_OTA_SLOT_LABEL_MAX] = {0};
-	char update_label[MESH_OTA_SLOT_LABEL_MAX] = {0};
-	uint32_t running_size = 0;
-	uint32_t update_size = 0;
-	remote_ota_slot_snapshot(mac, running_label, update_label,
-	                         &running_size, &update_size);
-
-	size_t pos = 0;
-	pos = append_fmt(out, sizeof(out), pos,
-	                 "{\"enabled\":%s,\"supported\":%s,\"busy\":%s,"
-	                 "\"state\":\"%s\",\"written_bytes\":%lu,\"total_bytes\":%lu,"
-	                 "\"target_mac\":\"%s\",\"route_ready\":%s,"
-	                 "\"telemetry_recent\":%s,\"telemetry_ready\":%s,"
-	                 "\"target_tag\":",
-	                 ota_enabled() ? "true" : "false",
-	                 supported ? "true" : "false",
-	                 state == NODE0_OTA_UPDATING ? "true" : "false",
-	                 ota_state_name(state),
-	                 (unsigned long)written,
-	                 (unsigned long)total,
-	                 mac_hex,
-	                 route_ready ? "true" : "false",
-	                 telemetry_recent ? "true" : "false",
-	                 telemetry_ready ? "true" : "false");
-	pos = append_json_string(out, sizeof(out), pos, target_ok ? tag : "");
-	pos = append_fmt(out, sizeof(out), pos, ",\"running_label\":");
-	pos = append_json_string(out, sizeof(out), pos, running_label);
-	pos = append_fmt(out, sizeof(out), pos,
-	                 ",\"running_size\":%lu,\"update_label\":",
-	                 (unsigned long)running_size);
-	pos = append_json_string(out, sizeof(out), pos, update_label);
-	pos = append_fmt(out, sizeof(out), pos,
-	                 ",\"update_size\":%lu,\"last_result\":",
-	                 (unsigned long)update_size);
-	pos = append_json_string(out, sizeof(out), pos, last_result);
-	pos = append_fmt(out, sizeof(out), pos, ",\"last_error\":");
-	pos = append_json_string(out, sizeof(out), pos, effective_error);
-	pos = append_fmt(out, sizeof(out), pos, ",\"remote_message\":");
-	pos = append_json_string(out, sizeof(out), pos, remote_message);
-	pos = append_fmt(out, sizeof(out), pos,
-	                 ",\"mode\":");
-	pos = append_json_string(out, sizeof(out), pos, mode);
-	pos = append_fmt(out, sizeof(out), pos,
-	                 ",\"v2_supported\":%s,\"v2_ready\":%s,"
-	                 "\"op_id\":%lu,\"chunk_size\":%lu,"
-	                 "\"offset\":%lu,\"image_size\":%lu,"
-	                 "\"last_status_age_ms\":%ld,\"fallback_reason\":",
-	                 v2_supported ? "true" : "false",
-	                 v2_ready ? "true" : "false",
-	                 (unsigned long)op_id,
-	                 (unsigned long)chunk_size,
-	                 (unsigned long)written,
-	                 (unsigned long)total,
-	                 last_status_age_ms);
-	pos = append_json_string(out, sizeof(out), pos, fallback_reason);
-	pos = append_fmt(out, sizeof(out), pos, "}");
-
+	size_t pos = append_remote_ota_status(out, sizeof(out), 0, mac, tag, target_ok, target_err);
+	if (pos >= sizeof(out) - 1) return http_json_error(req, "500 Internal Server Error", "OTA status too large");
 	httpd_resp_set_type(req, "application/json");
 	httpd_resp_set_hdr(req, "Cache-Control", "no-store");
 	return httpd_resp_send(req, out, HTTPD_RESP_USE_STRLEN);
@@ -6583,6 +6574,7 @@ static void remote_op_relay(const remote_op_t *op)
 	uint32_t v2_op_id = 0;
 	uint8_t sha[MESH_V2_OTA_SHA256_LEN] = {0};
 
+	if (!op->reboot) remote_ota_status_begin(op->mac, op->tag, op->total_len);
 	do {
 		if (!node_route_current(op->mac)) {
 			snprintf(err_msg, sizeof(err_msg), "target route not ready");
@@ -6635,8 +6627,6 @@ static void remote_op_relay(const remote_op_t *op)
 			         (unsigned long)op->debug_route_loss_after_sends);
 		}
 #endif
-		remote_ota_status_begin(op->mac, op->tag, op->total_len);
-
 		v2_op_id = remote_ota_next_op_id();
 		remote_ota_status_mark_v2(v2_op_id, REMOTE_OTA_V2_CHUNK_SIZE);
 
@@ -6761,7 +6751,6 @@ static void remote_op_worker(void *arg)
 		if (xQueueReceive(s_remote_op_queue, &op, portMAX_DELAY) != pdTRUE) {
 			continue;
 		}
-		s_remote_op_active = true;
 		/* serialize against the local /ota self-flash handler */
 		if (xSemaphoreTake(s_ota_mutex, portMAX_DELAY) == pdTRUE) {
 			remote_op_relay(&op);
@@ -6770,29 +6759,27 @@ static void remote_op_worker(void *arg)
 		if (op.buf) {
 			free(op.buf);
 		}
-		s_remote_op_active = false;
+		atomic_store(&s_remote_op_active, false);
 	}
 }
 
 static bool remote_op_busy(void)
 {
-	return s_remote_op_active ||
-	       (s_remote_op_queue && uxQueueMessagesWaiting(s_remote_op_queue) > 0);
+	return atomic_load(&s_remote_op_active);
 }
 
 static esp_err_t http_ota_remote_post(httpd_req_t *req)
 {
 	if (!ota_enabled()) {
-		remote_ota_status_finish(NODE0_OTA_FAILED,
-		                         "OTA disabled: set CONFIG_NODE0_OTA_PIN");
 		return http_json_error(req, "403 Forbidden",
 		                       "OTA disabled: set CONFIG_NODE0_OTA_PIN");
 	}
 
 	if (!ota_check_pin(req)) {
-		remote_ota_status_finish(NODE0_OTA_FAILED, "bad OTA PIN");
 		return http_json_error(req, "403 Forbidden", "bad OTA PIN");
 	}
+	if (!s_remote_op_queue || !s_remote_ota_ack_sem)
+		return http_json_error(req, "503 Service Unavailable", "remote OTA unavailable");
 	if (remote_op_busy()) {
 		return http_json_error(req, "409 Conflict",
 		                       "remote OTA/reboot already running");
@@ -6843,7 +6830,10 @@ static esp_err_t http_ota_remote_post(httpd_req_t *req)
 				snprintf(err_msg, sizeof(err_msg), "target route not ready");
 				break;
 			}
-			if (!remote_ota_v2_supported_for_mac(target_mac)) {
+			ota_link_t link = remote_ota_link(target_mac, 16);
+			if (link == OTA_LINK_PENDING)
+				return http_json_error(req, "503 Service Unavailable", remote_ota_link_error(link));
+			if (link != OTA_LINK_READY || !node_route_current(target_mac)) {
 				snprintf(err_msg, sizeof(err_msg), "target OTA v2 not ready");
 				break;
 			}
@@ -6896,7 +6886,7 @@ static esp_err_t http_ota_remote_post(httpd_req_t *req)
 			op.total_len = (uint32_t)total_len;
 			op.reboot = false;
 
-			if (xQueueSend(s_remote_op_queue, &op, 0) != pdTRUE) {
+			if (!remote_op_submit(&op)) {
 				snprintf(err_msg, sizeof(err_msg),
 				         "remote op queue busy");
 				break;
@@ -6915,7 +6905,7 @@ static esp_err_t http_ota_remote_post(httpd_req_t *req)
 	if (buf) {
 		free(buf);
 	}
-	remote_ota_status_finish(NODE0_OTA_FAILED, err_msg);
+	/* Only the worker owns the state of an accepted operation. */
 	ESP_LOGW(TAG, "remote OTA failed: %s", err_msg);
 	return http_json_error(req, "400 Bad Request", err_msg);
 }
@@ -8893,11 +8883,12 @@ esp_err_t log_http_server_init(void)
 	}
 	s_remote_ota_ack_sem = xSemaphoreCreateBinary();
 	s_remote_op_queue = xQueueCreate(1, sizeof(remote_op_t));
-	if (s_remote_op_queue) {
-		xTaskCreate(remote_op_worker, "remote_op", 8192, NULL, 5, NULL);
-	} else {
-		ESP_LOGE(TAG, "remote op queue alloc failed; remote ops disabled");
+	if (s_remote_op_queue && (!s_ota_mutex ||
+	    xTaskCreate(remote_op_worker, "remote_op", 8192, NULL, 5, NULL) != pdPASS)) {
+		vQueueDelete(s_remote_op_queue);
+		s_remote_op_queue = NULL;
 	}
+	if (!s_remote_op_queue) ESP_LOGE(TAG, "remote op worker unavailable");
 	if (!s_remote_ota_ack_sem) {
 		ESP_LOGW(TAG, "remote OTA ACK semaphore allocation failed; remote OTA disabled");
 	}
