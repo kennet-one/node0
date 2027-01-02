@@ -20,6 +20,8 @@
 #include "esp_err.h"
 #include "esp_flash.h"
 #include "esp_app_desc.h"
+#include "esp_core_dump.h"
+#include "esp_memory_utils.h"
 #include "esp_heap_caps.h"
 #include "esp_image_format.h"
 #include "esp_mac.h"
@@ -5002,6 +5004,56 @@ bool log_http_server_admin_pin_valid(httpd_req_t *req)
 	return ota_check_pin(req);
 }
 
+/* Only on an explicit authenticated request. A retained dump can predate
+ * the current boot or firmware; never return memory, register data or logs. */
+static esp_err_t http_admin_crash_summary(httpd_req_t *req)
+{
+#if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
+	esp_err_t err = esp_core_dump_image_check();
+	if (err == ESP_ERR_NOT_FOUND)
+		return http_json_error(req, "404 Not Found", "no stored crash");
+	if (err != ESP_OK)
+		return http_json_error(req, "500 Internal Server Error", "crash integrity check failed");
+
+	esp_core_dump_summary_t dump = {0};
+	if (esp_core_dump_get_summary(&dump) != ESP_OK || !dump.exc_tcb)
+		return http_json_error(req, "500 Internal Server Error", "crash summary unavailable");
+
+	dump.exc_task[sizeof(dump.exc_task) - 1] = '\0';
+	for (char *p = dump.exc_task; *p; ++p) {
+		if ((unsigned char)*p > 126) *p = '?';
+	}
+	char *sha = (char *)dump.app_elf_sha256;
+	sha[sizeof(dump.app_elf_sha256) - 1] = '\0';
+	if (strspn(sha, "0123456789abcdefABCDEF") != strlen(sha)) sha[0] = '\0';
+	char out[640];
+	size_t pos = append_fmt(out, sizeof(out), 0, "{\"ok\":true,\"stored_elf_prefix\":");
+	pos = append_json_string(out, sizeof(out), pos, sha);
+	pos = append_fmt(out, sizeof(out), pos, ",\"running_elf_prefix\":");
+	pos = append_json_string(out, sizeof(out), pos, esp_app_get_elf_sha256_str());
+	pos = append_fmt(out, sizeof(out), pos, ",\"task\":");
+	pos = append_json_string(out, sizeof(out), pos, dump.exc_task);
+	pos = append_fmt(out, sizeof(out), pos,
+	                 ",\"pc\":\"0x%08lx\",\"cause\":%lu,\"corrupted\":%s,\"backtrace\":[",
+	                 (unsigned long)dump.exc_pc, (unsigned long)dump.ex_info.exc_cause,
+	                 dump.exc_bt_info.corrupted ? "true" : "false");
+	const esp_core_dump_bt_info_t *bt = &dump.exc_bt_info;
+	for (size_t i = 0; i < bt->depth && i < sizeof(bt->bt) / sizeof(bt->bt[0]); ++i) {
+		if (!esp_ptr_executable((const void *)(uintptr_t)bt->bt[i])) break;
+		pos = append_fmt(out, sizeof(out), pos, "%s\"0x%08lx\"",
+		                 i ? "," : "", (unsigned long)bt->bt[i]);
+	}
+	pos = append_fmt(out, sizeof(out), pos, "]}");
+	if (pos >= sizeof(out) - 1)
+		return http_json_error(req, "500 Internal Server Error", "crash summary too large");
+	httpd_resp_set_type(req, "application/json");
+	httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+	return httpd_resp_send(req, out, pos);
+#else
+	return http_json_error(req, "404 Not Found", "flash crash storage disabled");
+#endif
+}
+
 static esp_err_t http_admin_check_post(httpd_req_t *req)
 {
 	if (!ota_enabled()) {
@@ -5013,6 +5065,10 @@ static esp_err_t http_admin_check_post(httpd_req_t *req)
 		return http_json_error(req, "403 Forbidden", "bad OTA PIN");
 	}
 
+	char query[16];
+	if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+	    strcmp(query, "crash=1") == 0)
+		return http_admin_crash_summary(req);
 	return http_json_ok(req, "admin unlocked");
 }
 
