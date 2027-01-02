@@ -693,8 +693,9 @@ void app_main(void)
 	ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_get_bandwidth(WIFI_IF_STA, &sta_bw));
 	ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_get_bandwidth(WIFI_IF_AP, &ap_bw));
 	ESP_ERROR_CHECK_WITHOUT_ABORT(esp_mesh_get_beacon_interval(&beacon_ms));
-	ESP_LOGI(MESH_TAG, "pre-start radio STA20=%d AP20=%d beacon=%d ms",
-	         sta_bw == WIFI_BW20, ap_bw == WIFI_BW20, beacon_ms);
+	ESP_LOGI(MESH_TAG, "pre-start radio STA20=%d AP20=%d beacon=%d ms mesh_slots=%u",
+	         sta_bw == WIFI_BW20, ap_bw == WIFI_BW20, beacon_ms,
+	         (unsigned)cfg.mesh_ap.max_connection);
 
 	ESP_ERROR_CHECK(log_http_server_init());
 	ESP_ERROR_CHECK(log_http_server_start());
