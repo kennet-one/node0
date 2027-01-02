@@ -398,8 +398,8 @@ static size_t append_ui_status_json_for_mac(char *out, size_t cap, size_t pos,
                                             const uint8_t mac[6],
                                             bool include_tasks,
                                             bool include_ota);
-static void remote_ota_note_node_seen(const uint8_t mac[6], bool uptime_valid,
-                                      uint32_t uptime_s);
+static void remote_ota_note_topology(const uint8_t mac[6], const char *running_label,
+                                     uint32_t uptime_s, bool has_diag, uint32_t boot_seq);
 static bool node_boot_seq_for_mac(const uint8_t mac[6], uint32_t *boot_seq);
 static esp_err_t mesh_send_log_ctrl(const uint8_t to_mac[6], bool enable);
 static bool selected_remote_stream_needs_rearm(const uint8_t mac[6]);
@@ -2225,7 +2225,6 @@ void log_http_server_node_seen_uptime(const uint8_t mac[6], const char *tag,
 		selected_remote_stream_note_rearm(mac, err);
 	}
 
-	remote_ota_note_node_seen(mac, uptime_valid, uptime_s);
 	mesh_stream_mark_changed();
 	keelink_server_publish_inventory();
 }
@@ -2426,7 +2425,8 @@ void log_http_server_node_topology(const uint8_t mac[6],
 	}
 	portEXIT_CRITICAL(&s_nodes_lock);
 
-	remote_ota_note_node_seen(mac, true, topology->uptime_s);
+	if (has_ota_slots)
+		remote_ota_note_topology(mac, ota_running_label, topology->uptime_s, has_diag, boot_seq);
 	mesh_stream_mark_changed();
 	keelink_server_publish_inventory();
 }
@@ -3414,46 +3414,40 @@ static void remote_ota_status_finish(node0_ota_state_t state, const char *msg)
 }
 
 static bool remote_ota_reboot_observed(const remote_ota_status_t *status,
+                                       const char *running_label,
                                        uint32_t uptime_s,
                                        bool boot_seq_valid,
                                        uint32_t boot_seq)
 {
-	if (!status) return false;
+	/* A restart during PREPARE is not the reboot into the committed image.
+	 * Compare the COMMIT ack's slot pair with this topology, never cached data. */
+	if (!status || !running_label || !running_label[0] ||
+	    !status->running_label[0] || strcmp(status->update_label, running_label) ||
+	    !strcmp(status->running_label, running_label)) return false;
 
-	if (status->reboot_boot_seq_valid &&
-	    boot_seq_valid &&
-	    boot_seq != status->reboot_baseline_boot_seq) {
-		return true;
-	}
+	if (status->reboot_boot_seq_valid && boot_seq_valid)
+		return boot_seq != status->reboot_baseline_boot_seq;
 
-	if (status->reboot_uptime_valid) {
-		return uptime_s + 5U < status->reboot_baseline_uptime_s;
-	}
-
-	return uptime_s <= 30U;
+	/* Older topology has A/B labels but no boot identifier. */
+	return uptime_s <= 30U || (status->reboot_uptime_valid &&
+	       status->reboot_baseline_uptime_s > 5U &&
+	       uptime_s < status->reboot_baseline_uptime_s - 5U);
 }
 
-static void remote_ota_note_node_seen(const uint8_t mac[6], bool uptime_valid,
-                                      uint32_t uptime_s)
+static void remote_ota_note_topology(const uint8_t mac[6], const char *running_label,
+                                     uint32_t uptime_s, bool has_diag, uint32_t boot_seq)
 {
-	if (!mac || !uptime_valid) {
-		return;
-	}
-
 	char result[96];
 	snprintf(result, sizeof(result),
 	         "remote OTA booted, uptime %lus",
 	         (unsigned long)uptime_s);
 
-	uint32_t boot_seq = 0;
-	bool boot_seq_valid = node_boot_seq_for_mac(mac, &boot_seq);
-
 	portENTER_CRITICAL(&s_remote_ota_lock);
 	if (s_remote_ota_status.target_valid &&
 	    mac_eq(mac, s_remote_ota_status.target_mac) &&
 	    s_remote_ota_status.state == NODE0_OTA_REBOOTING &&
-	    remote_ota_reboot_observed(&s_remote_ota_status, uptime_s,
-	                               boot_seq_valid, boot_seq)) {
+	    remote_ota_reboot_observed(&s_remote_ota_status, running_label,
+	                               uptime_s, has_diag, boot_seq)) {
 		s_remote_ota_status.state = NODE0_OTA_SUCCESS;
 		s_remote_ota_status.finished_ms = ms_now();
 		strncpy(s_remote_ota_status.last_result, result,
