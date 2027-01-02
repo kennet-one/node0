@@ -2,5 +2,5 @@ dependencies:
   keemash_mesh_core:
     git: https://github.com/kennet-one/keemash_core.git
     path: .
-    version: 8f1872ac4d5b15c66e51cc6a1173c6712163e354
+    version: aa5bb95800ce838c98e0895380f0800129c1d060
   espressif/mdns: "1.12.0"
