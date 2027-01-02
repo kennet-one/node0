@@ -1,8 +1,6 @@
 /* km_mesh_netif.h — IP over the KeeMASH mesh (TCP-over-mesh, phase 2).
  *
- * Ethernet frames ride MESH_PROTO_AP / MESH_PROTO_STA esp_mesh packets;
- * the V2/bulk plane stays MESH_PROTO_BIN — the app's single mesh_rx_task
- * demuxes by data.proto and feeds km_netif_rx().
+ * Ethernet frames use the KM prefix inside MESH_PROTO_BIN.
  */
 #pragma once
 
@@ -11,6 +9,8 @@
 #include "esp_err.h"
 #include "esp_mesh.h"
 #include "esp_netif.h"
+
+#define KM_NETIF_PACKET_MAX 1470U /* KM prefix + Ethernet header + MTU */
 
 #ifdef __cplusplus
 extern "C" {
@@ -27,9 +27,7 @@ esp_err_t km_netif_root_start(void);
  * esp_netif_create_default_wifi_mesh_netifs() (it is destroyed here). */
 esp_err_t km_netif_node_start(esp_netif_t *default_sta);
 
-/* Feed a received esp_mesh frame into lwip. Call from the app's
- * mesh_rx_task for packets with data.proto MESH_PROTO_AP (root) or
- * MESH_PROTO_STA (child). BIN packets never reach here. */
+/* Feed a KM-prefixed BIN frame into lwIP from the single mesh RX task. */
 void km_netif_rx(mesh_addr_t *from, mesh_data_t *data);
 
 /* Child: write the mesh STA IPv4 address (e.g. "10.0.0.5") into buf.

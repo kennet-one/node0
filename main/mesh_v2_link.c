@@ -1,4 +1,5 @@
 #include "mesh_v2_link.h"
+#include "km_mesh_netif.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -6,11 +7,15 @@
 
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_mac.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_mesh.h"
 #include "esp_wifi.h"
 #include "sdkconfig.h"
 
 #include "keemash_mesh_hooks.h"
+#include "keemash_mesh_proto.h"
 #include "keemash_mesh_tx_broker.h"
 #include "keemash_keelink.h"
 #include "keelink_server.h"
@@ -22,19 +27,44 @@
 static keemash_mesh_tx_broker_t *s_tx_broker;
 static const char *TAG = "mesh_v2_link";
 
+/* Downlink only. Reliable V2 has its own ACK/replay; the KM IP tunnel
+ * uses TCP/ARP/DHCP retries. A blocked radio send to a vanished peer
+ * must not stall HELLO replies for every other child. */
+static bool nonblocking_downlink(const uint8_t *p, size_t len)
+{
+	if (len >= 16 && p[0] == 0x4b && p[1] == 0x4d) return true;
+	return len >= sizeof(mesh_v2_hdr_t) &&
+	       p[0] == MESH_PKT_MAGIC && p[1] == MESH_PKT_VERSION_V2 &&
+	       p[2] >= MESH_V2_TYPE_RELIABLE_HELLO &&
+	       p[2] <= MESH_V2_TYPE_RELIABLE_LOST;
+}
+
 static esp_err_t raw_mesh_send(void *user, const uint8_t dst[6],
 			       const void *packet, size_t packet_len)
 {
 	(void)user;
+	if (!dst || !packet || !packet_len) return ESP_ERR_INVALID_ARG;
 	mesh_addr_t dest = {0};
-	if (dst) memcpy(dest.addr, dst, 6);
+	memcpy(dest.addr, dst, 6);
+	bool async_tx = nonblocking_downlink(packet, packet_len);
 	mesh_data_t data = {
 		.data = (uint8_t *)packet,
 		.size = packet_len,
 		.proto = MESH_PROTO_BIN,
-		.tos = MESH_TOS_P2P,
+		.tos = async_tx ? MESH_TOS_DEF : MESH_TOS_P2P,
 	};
-	return esp_mesh_send(&dest, &data, MESH_DATA_P2P, NULL, 0);
+	int flags = MESH_DATA_P2P | (async_tx ? MESH_DATA_NONBLOCK : 0);
+	esp_err_t err = esp_mesh_send(&dest, &data, flags, NULL, 0);
+	if (err != ESP_OK) {
+		static TickType_t last_warning;
+		TickType_t now = xTaskGetTickCount();
+		if (!last_warning || now - last_warning >= pdMS_TO_TICKS(5000)) {
+			last_warning = now;
+			ESP_LOGW(TAG, "downlink " MACSTR " len=%u async=%d err=%s",
+			         MAC2STR(dst), (unsigned)packet_len, async_tx, esp_err_to_name(err));
+		}
+	}
+	return err;
 }
 
 void mesh_v2_link_require(void)
@@ -43,7 +73,7 @@ void mesh_v2_link_require(void)
 	keemash_mesh_tx_broker_config_t cfg = {
 		.slots = 32,
 		.control_reserved_slots = 4,
-		.max_packet_size = 512,
+		.max_packet_size = KM_NETIF_PACKET_MAX,
 		.task_stack_words = 4096,
 		.task_priority = 7,
 		.task_name = "mesh_tx",

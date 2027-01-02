@@ -7200,6 +7200,7 @@ static size_t append_health_json(char *out, size_t cap, size_t pos)
 	long app_age = remote_stream ? node_app_age_ms_at(selected_mac, now) : -1;
 	size_t internal_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 	size_t internal_min = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+	size_t internal_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 	size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 	size_t psram_min = heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 	keemash_mesh_tx_broker_stats_t tx = {0};
@@ -7225,19 +7226,26 @@ static size_t append_health_json(char *out, size_t cap, size_t pos)
 	pos = append_fmt(out, cap, pos,
 	                 ",\"remote_app_age_ms\":%ld,"
 	                 "\"heap_internal_free\":%lu,\"heap_internal_min\":%lu,"
+	                 "\"heap_internal_largest\":%lu,"
 	                 "\"heap_psram_free\":%lu,\"heap_psram_min\":%lu,"
 	                 "\"mesh_tx_pending\":%lu,\"mesh_tx_accepted\":%lu,"
 	                 "\"mesh_tx_completed\":%lu,\"mesh_tx_rejected_full\":%lu,"
+	                 "\"mesh_tx_high_watermark\":%lu,\"mesh_tx_rejected_reserved\":%lu,"
+	                 "\"mesh_tx_rejected_size\":%lu,"
 	                 "\"mesh_tx_transport_errors\":%lu,\"mesh_tx_last_err\":%ld}",
 	                 app_age,
 	                 (unsigned long)internal_free,
 	                 (unsigned long)internal_min,
+	                 (unsigned long)internal_largest,
 	                 (unsigned long)psram_free,
 	                 (unsigned long)psram_min,
 	                 (unsigned long)tx.pending,
 	                 (unsigned long)tx.accepted,
 	                 (unsigned long)tx.completed,
 	                 (unsigned long)tx.rejected_full,
+	                 (unsigned long)tx.high_watermark,
+	                 (unsigned long)tx.rejected_reserved,
+	                 (unsigned long)tx.rejected_size,
 	                 (unsigned long)tx.transport_errors,
 	                 (long)tx.last_transport_err);
 	return pos;

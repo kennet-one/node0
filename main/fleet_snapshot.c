@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -22,7 +23,7 @@ static void publisher_task(void *arg);
  * the single publisher task) and flips under the copy mutex; readers copy the
  * active entry under the same short mutex. A publish never writes a buffer a
  * reader may be copying. */
-static fleet_node_t s_snap[2][FLEET_SNAPSHOT_MAX];
+static fleet_node_t (*s_snap)[FLEET_SNAPSHOT_MAX];
 static uint32_t s_snap_count[2];
 static uint32_t s_snap_generation;
 static uint8_t s_snap_active;
@@ -32,15 +33,29 @@ static bool s_started;
 void fleet_snapshot_start(void)
 {
     if (s_started) return;
-    s_started = true;
+    /* Task-only snapshots: leave internal RAM for Wi-Fi and TLS handshakes. */
+    s_snap = heap_caps_calloc_prefer(2, sizeof(*s_snap), 2,
+                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                     MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!s_snap) {
+        ESP_LOGE(TAG, "fleet buffers unavailable");
+        return;
+    }
     s_snap_copy_lock = xSemaphoreCreateMutex();
     if (!s_snap_copy_lock) {
+        heap_caps_free(s_snap);
+        s_snap = NULL;
         ESP_LOGE(TAG, "copy mutex alloc failed; snapshot disabled");
         return;
     }
     if (xTaskCreate(publisher_task, "fleet_snap", 6144, NULL, 4, NULL) != pdPASS) {
+        vSemaphoreDelete(s_snap_copy_lock);
+        s_snap_copy_lock = NULL;
+        heap_caps_free(s_snap);
+        s_snap = NULL;
         ESP_LOGE(TAG, "publisher task create failed");
     } else {
+        s_started = true;
         ESP_LOGI(TAG, "fleet snapshot publisher started (250 ms cadence)");
     }
 }

@@ -2,17 +2,15 @@
  *
  * Ported from esp-idf examples/mesh/ip_internal_network/main/mesh_netif.c
  * (Espressif, Public Domain / CC0) and adapted for KeeMASH:
- *  - no self-owned receive task: the app's single mesh_rx_task demuxes
- *    by data.proto (MESH_PROTO_BIN = V2/bulk plane; MESH_PROTO_AP/STA =
- *    this glue) and calls km_netif_rx();
- *  - netif MTU pinned to 1458 = MESH_MPS(1472) - 14B eth header, so lwip
- *    never emits frames the mesh cannot carry (the stock example omits
- *    this and only survives small MQTT packets);
+ *  - mesh_rx_task demuxes KM-prefixed BIN frames and calls km_netif_rx();
+ *  - TX uses the same paced broker as V2, including full MTU frames;
  *  - root: mesh AP netif 10.0.0.1/16 + DHCP server + lwip NAPT toward
  *    the LAN; children reach the outside world through the root.
  *  - child: mesh-link STA netif + DHCP client -> 10.0.0.x.
  */
 #include "km_mesh_netif.h"
+#include "keemash_mesh_core.h"
+#include "mesh_v2_link.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,7 +33,7 @@
 /* Full-size frames died at tunnel_send (2026-12-13): eth 14B + MTU
  * 1458 = 1472B frame + 2B magic = 1474 > esp_mesh_send cap 1472.
  * MTU 1454 -> eth 1468 + 2 = 1470 = exact fit. */
-#define KM_NETIF_MTU      1454
+#define KM_NETIF_MTU      (KM_NETIF_PACKET_MAX - 2U - 14U)
 #define KM_RTBL_ENTRIES   50     /* CONFIG_MESH_ROUTE_TABLE_SIZE */
 
 static const char *TAG = "km_netif";
@@ -86,38 +84,20 @@ static volatile bool s_root_known = false;
 static esp_err_t tunnel_send(const uint8_t dst[6], const void *frame,
                              size_t len)
 {
-    if (len < 14 || len > 1470 - 2)
+    if (!frame || len < 14 || len > KM_NETIF_PACKET_MAX - 2)
         return ESP_ERR_INVALID_ARG;
+    if (!dst && !s_root_known)
+        return ESP_ERR_INVALID_STATE;
     uint8_t *buf = malloc(2 + len);
     if (!buf)
         return ESP_ERR_NO_MEM;
     buf[0] = KM_NETIF_MAGIC0;
     buf[1] = KM_NETIF_MAGIC1;
     memcpy(buf + 2, frame, len);
-    mesh_data_t data = {
-        .data = buf,
-        .size = 2 + len,
-        .proto = MESH_PROTO_BIN,
-        .tos = MESH_TOS_P2P,
-    };
-    esp_err_t err;
-    if (dst) {
-        mesh_addr_t a;
-        memcpy(a.addr, dst, sizeof(a.addr));
-        err = esp_mesh_send(&a, &data, MESH_DATA_P2P, NULL, 0);
-        ESP_LOGI(TAG, "KMIP tx dst=%02x%02x%02x%02x%02x%02x len=%u err=%s",
-                 dst[0], dst[1], dst[2], dst[3], dst[4], dst[5],
-                 (unsigned)len, esp_err_to_name(err));
-    } else {
-        /* no dst: only valid once the V2 root identity is known */
-        if (!s_root_known) {
-            free(buf);
-            return ESP_ERR_INVALID_STATE;
-        }
-        mesh_addr_t a;
-        memcpy(a.addr, s_root_mac, sizeof(a.addr));
-        err = esp_mesh_send(&a, &data, MESH_DATA_P2P, NULL, 0);
-    }
+    /* Broker copies the bytes before returning. Do not block tcpip_thread
+     * on radio TX or consume the slots reserved for control traffic. */
+    esp_err_t err = mesh_v2_link_send(dst ? dst : s_root_mac, buf, 2 + len,
+                                      KEEMASH_REL_PRIORITY_NORMAL);
     free(buf);
     return err;
 }
@@ -127,20 +107,21 @@ static esp_err_t tunnel_send(const uint8_t dst[6], const void *frame,
 static esp_err_t root_ap_transmit(void *h, void *buffer, size_t len)
 {
     static const uint8_t bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
-    (void)h;
-    /* Pace mesh TX (broker rc.16 lesson + 13.12): lwIP pushes at full
-     * speed; the mesh adapter mutex goes hot and libmesh corrupts
-     * under sustained back-to-back sends. 1ms every 2nd frame. */
-    static uint32_t s_tx_frames = 0;
-    if ((s_tx_frames++ & 0x1) == 0)
-        vTaskDelay(1);
+    const km_netif_driver_t *drv = h;
+    if (!drv || !buffer || len < 14 || len > KM_NETIF_PACKET_MAX - 2)
+        return ESP_ERR_INVALID_ARG;
     const uint8_t *dst = (const uint8_t *)buffer;
+    if (!memcmp(dst, drv->sta_mac, 6) || !memcmp(dst, s_own_mac, 6))
+        return ESP_OK;
     if (memcmp(dst, bcast, 6) == 0) {
         static mesh_addr_t table[KM_RTBL_ENTRIES];
         int n = 0;
-        esp_mesh_get_routing_table(table, sizeof(table), &n);
-        esp_err_t err = ESP_OK;
+        esp_err_t err = esp_mesh_get_routing_table(table, sizeof(table), &n);
+        if (err != ESP_OK) return err;
         for (int i = 0; i < n; i++) {
+            /* The routing table includes our STA, not just children. */
+            if (!memcmp(table[i].addr, drv->sta_mac, 6) ||
+                !memcmp(table[i].addr, s_own_mac, 6)) continue;
             esp_err_t e = tunnel_send(table[i].addr, buffer, len);
             if (e != ESP_OK)
                 err = e;
@@ -162,9 +143,6 @@ static esp_err_t root_ap_transmit_wrap(void *h, void *buffer, size_t len,
 static esp_err_t node_sta_transmit(void *h, void *buffer, size_t len)
 {
     (void)h;
-    static uint32_t s_tx_frames = 0;
-    if ((s_tx_frames++ & 0x1) == 0)
-        vTaskDelay(1);
     return tunnel_send(NULL, buffer, len);
 }
 
@@ -217,7 +195,10 @@ static km_netif_driver_t *km_driver_alloc(esp_err_t (*attach)(esp_netif_t *, voi
         return NULL;
     }
     drv->base.post_attach = attach;
-    esp_wifi_get_mac(WIFI_IF_STA, drv->sta_mac);
+    if (esp_wifi_get_mac(WIFI_IF_STA, drv->sta_mac) != ESP_OK) {
+        free(drv);
+        return NULL;
+    }
     return drv;
 }
 
@@ -460,7 +441,7 @@ void km_netif_rx(mesh_addr_t *from, mesh_data_t *data)
         return;
     const uint8_t *frame = data->data + 2;
     size_t len = data->size - 2;
-    ESP_LOGI(TAG, "KMIP rx len=%u ethdst=%02x%02x%02x%02x%02x%02x",
+    ESP_LOGD(TAG, "KMIP rx len=%u ethdst=%02x%02x%02x%02x%02x%02x",
              (unsigned)len, frame[0], frame[1], frame[2],
              frame[3], frame[4], frame[5]);
 
@@ -488,7 +469,7 @@ void km_netif_rx(mesh_addr_t *from, mesh_data_t *data)
             memcpy(rep + 32, frame + 14 + 8, 6);  /* tha = sender       */
             memcpy(rep + 38, frame + 14 + 14, 4); /* tpa = sender ip    */
             esp_err_t e = tunnel_send(from->addr, rep, sizeof(rep));
-            ESP_LOGI(TAG, "ARP fast-reply to %02x%02x%02x%02x%02x%02x "
+            ESP_LOGD(TAG, "ARP fast-reply to %02x%02x%02x%02x%02x%02x "
                      "err=%s", from->addr[0], from->addr[1],
                      from->addr[2], from->addr[3], from->addr[4],
                      from->addr[5], esp_err_to_name(e));

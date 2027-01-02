@@ -22,7 +22,11 @@ static SemaphoreHandle_t s_sample_lock = NULL;
 static stack_monitor_snapshot_t s_snapshot;
 static bool s_snapshot_valid = false;
 
-static TaskStatus_t s_prev[STACK_MONITOR_CAPTURE_MAX_TASKS];
+/* Only retain the counters needed for deltas, never pointers to old tasks. */
+static struct {
+	UBaseType_t number;
+	uint32_t runtime;
+} s_prev[STACK_MONITOR_CAPTURE_MAX_TASKS];
 static UBaseType_t s_prev_count = 0;
 static bool s_have_prev = false;
 
@@ -155,15 +159,6 @@ static bool collect_sample_locked(stack_monitor_snapshot_t *snapshot, bool emit_
 			}
 		}
 
-		for (UBaseType_t i = 0; i < count; ++i) {
-			if (i >= STACK_MONITOR_CAPTURE_MAX_TASKS) break;
-			s_prev[i] = cur[i];
-		}
-		s_prev_count = count;
-		if (s_prev_count > STACK_MONITOR_CAPTURE_MAX_TASKS) {
-			s_prev_count = STACK_MONITOR_CAPTURE_MAX_TASKS;
-		}
-		s_have_prev = true;
 	} else {
 		uint64_t dt_total = 0;
 		uint64_t dt_idle = 0;
@@ -180,8 +175,8 @@ static bool collect_sample_locked(stack_monitor_snapshot_t *snapshot, bool emit_
 			bool found_prev = false;
 
 			for (UBaseType_t j = 0; j < s_prev_count; ++j) {
-				if (s_prev[j].xTaskNumber == c->xTaskNumber) {
-					prev_run = s_prev[j].ulRunTimeCounter;
+				if (s_prev[j].number == c->xTaskNumber) {
+					prev_run = s_prev[j].runtime;
 					found_prev = true;
 					break;
 				}
@@ -217,15 +212,6 @@ static bool collect_sample_locked(stack_monitor_snapshot_t *snapshot, bool emit_
 
 		}
 
-		for (UBaseType_t i = 0; i < count; ++i) {
-			if (i >= STACK_MONITOR_CAPTURE_MAX_TASKS) break;
-			s_prev[i] = cur[i];
-		}
-		s_prev_count = count;
-		if (s_prev_count > STACK_MONITOR_CAPTURE_MAX_TASKS) {
-			s_prev_count = STACK_MONITOR_CAPTURE_MAX_TASKS;
-		}
-
 		float cpu_load = 0.0f;
 		if (dt_total > 0) {
 			cpu_load = (float)(dt_total - dt_idle) * 100.0f / (float)dt_total;
@@ -241,6 +227,14 @@ static bool collect_sample_locked(stack_monitor_snapshot_t *snapshot, bool emit_
 		}
 		free(dt_arr);
 	}
+
+	s_prev_count = count < STACK_MONITOR_CAPTURE_MAX_TASKS ?
+		count : STACK_MONITOR_CAPTURE_MAX_TASKS;
+	for (UBaseType_t i = 0; i < s_prev_count; ++i) {
+		s_prev[i].number = cur[i].xTaskNumber;
+		s_prev[i].runtime = cur[i].ulRunTimeCounter;
+	}
+	s_have_prev = true;
 
 	if (emit_log) {
 		ESP_LOGI(TAG, "===== END STACK MONITOR =====");

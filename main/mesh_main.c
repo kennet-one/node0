@@ -433,8 +433,8 @@ static void mesh_event_handler(void *arg,
 		mesh_event_child_disconnected_t *child =
 		    (mesh_event_child_disconnected_t *)event_data;
 		ESP_LOGI(MESH_TAG,
-		         "<MESH_EVENT_CHILD_DISCONNECTED> aid:%d, " MACSTR,
-		         child->aid, MAC2STR(child->mac));
+		         "<MESH_EVENT_CHILD_DISCONNECTED> aid:%d, " MACSTR " reason:%u",
+		         child->aid, MAC2STR(child->mac), (unsigned)child->reason);
 	}
 	break;
 
@@ -642,11 +642,8 @@ void app_main(void)
 	ESP_ERROR_CHECK(esp_mesh_set_max_layer(CONFIG_MESH_MAX_LAYER));
 	ESP_ERROR_CHECK(esp_mesh_set_vote_percentage(1));
 	ESP_ERROR_CHECK(esp_mesh_set_xon_qsize(128));
-	/* default esp_mesh_send block time is forever: one blocked send to a
-	 * mid-bounce child jams the root broker and starves HELLO_ACKs for ALL
-	 * children (the ~25-min post-reboot recovery livelock). 5 s timeout:
-	 * fail fast, the 5 s HELLO retry recovers the session. */
-	esp_mesh_send_block_time(5000);
+	/* Bound the remaining legacy P2P sends below the V2 HELLO retry. */
+	ESP_ERROR_CHECK(esp_mesh_send_block_time(500));
 
 	ESP_ERROR_CHECK(esp_mesh_disable_ps());
 	/* Encrypted mesh children may be quiet for more than the 10 s default. */
@@ -686,6 +683,19 @@ void app_main(void)
 
 	ESP_ERROR_CHECK(esp_mesh_set_config(&cfg));
 
+	/* More beacon opportunities during a child's passive scan. Never
+	 * reconfigure Wi-Fi once self-organized mesh has started. */
+	ESP_ERROR_CHECK_WITHOUT_ABORT(esp_mesh_set_beacon_interval(100));
+	ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW20));
+	ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW20));
+	wifi_bandwidth_t sta_bw = 0, ap_bw = 0;
+	int beacon_ms = 0;
+	ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_get_bandwidth(WIFI_IF_STA, &sta_bw));
+	ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_get_bandwidth(WIFI_IF_AP, &ap_bw));
+	ESP_ERROR_CHECK_WITHOUT_ABORT(esp_mesh_get_beacon_interval(&beacon_ms));
+	ESP_LOGI(MESH_TAG, "pre-start radio STA20=%d AP20=%d beacon=%d ms",
+	         sta_bw == WIFI_BW20, ap_bw == WIFI_BW20, beacon_ms);
+
 	ESP_ERROR_CHECK(log_http_server_init());
 	ESP_ERROR_CHECK(log_http_server_start());
 	/* mesh lib INFO spam (xseqno/recv dups) floods the vprintf ring and burns CPU;
@@ -704,6 +714,8 @@ void app_main(void)
 	}
 	log_internal_heap("after BLE host start");
 #endif
+	/* Parent connect can start the tunnel netif immediately. */
+	mesh_v2_link_require();
 	ESP_ERROR_CHECK(esp_mesh_start());
 	/* Start the RX task immediately (idempotent): before the router join it
 	 * did not exist, children's upstream XON windows (~9 packets) closed and
@@ -714,7 +726,6 @@ void app_main(void)
 	heater_climate_cache_init();
 	mesh_sensors_cache_init();
 	keelink_ble_note_boot_checkpoint(90);
-	mesh_v2_link_require();
 	esp_err_t v2_init_err = mesh_v2_root_init();
 	ESP_ERROR_CHECK(v2_init_err);
 	esp_err_t ota3_err = ota_v3_service_init();
